@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Tool output
+*.csv
+pbi_dump/
+raw_out/
+*.har
+
+# Local bootstrap cache (also lives at ~/.cache/pbi_public)
+.cache/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
