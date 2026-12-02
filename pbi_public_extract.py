@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # pbi_public_extract.py
 #
-# Copyright (c) 2026
+# Copyright (c) 2026 grav3m1nd-byte
 # Released under the MIT License.
 #
 # A self-contained (standard-library-only) client for reports published to the web
