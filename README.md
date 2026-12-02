@@ -1,0 +1,219 @@
+# pbi_public_extract
+
+A single-file, dependency-free client for **publish-to-web** Power BI reports. Given only
+the public viewer URL, it rediscovers the same data-plane endpoints the report's own
+viewer uses, then reads the model schema, enumerates the report's visuals, and runs the
+queries behind them — returning the underlying rows as JSON previews or CSV.
+
+> [!WARNING]
+> **Authorized testing only.** Run this solely against reports that are in scope for an
+> engagement you are authorized to perform. "Publish to web" exposes a report to anyone
+> with the link, with no authentication; this tool automates reading what that setting
+> already makes public. You are responsible for staying within scope and the law.
+
+---
+
+## Why it exists
+
+When a report is shared with **Publish to web (public)**, Power BI serves the data behind
+every visual to anonymous callers. The web viewer bootstraps itself entirely from the
+`?r=` token in the URL. This tool reproduces that bootstrap so a tester can quickly assess
+what a public report actually exposes — not just what the visuals happen to show, but the
+full model schema and the rows reachable through it.
+
+## How it works
+
+Everything is derived from the report's own viewer; nothing is guessed.
+
+1. **`GET /view?r=<r>`** — the `r` token is `base64url(JSON)`; its `k` field is the
+   `X-PowerBI-ResourceKey`. The viewer HTML also exposes `resolvedClusterUri`, `requestId`
+   and `telemetrySessionId`. The data-plane host is the cluster URI with `-redirect`
+   rewritten to `-api`.
+2. **`GET {cluster}/public/reports/{key}/modelsAndExploration`** — yields the model id,
+   dataset id, report id, the inline table schema (when present), and every page's
+   visuals with their embedded queries. When the inline schema is absent, the tool falls
+   back to **`POST {cluster}/public/reports/conceptualschema`** for the full column list.
+3. **`POST {cluster}/public/reports/querydata`** — runs a query and returns the rows,
+   which the tool decodes from Power BI's DataShapeResult (DSR) wire format.
+
+A HAR capture is only needed as a fallback, for when the viewer page or payload has
+changed shape (see [HAR fallback](#har-fallback)).
+
+## Requirements
+
+- **Python 3.8+**, standard library only. No `pip install` step.
+- `brotli` is used automatically **if present**, but is optional; the tool works without it.
+
+## Install
+
+```bash
+curl -O https://example.com/pbi_public_extract.py   # or clone the repo
+chmod +x pbi_public_extract.py
+```
+
+## Quick start
+
+```bash
+# What does this public report expose?
+python3 pbi_public_extract.py info   "https://app.powerbi.com/view?r=eyJrIjoi..."
+python3 pbi_public_extract.py schema "https://app.powerbi.com/view?r=eyJrIjoi..."
+
+# See the report's pages and the visuals on each
+python3 pbi_public_extract.py structure "https://app.powerbi.com/view?r=eyJrIjoi..."
+
+# Pull every row of a table to CSV
+python3 pbi_public_extract.py query "https://app.powerbi.com/view?r=eyJrIjoi..." \
+    --entity "Staff Listing" --columns '*' --count 0 --all --out staff.csv
+```
+
+## Commands
+
+| Command      | What it does |
+|--------------|--------------|
+| `decode`     | Decode the `r=` token to its resource key / tenant id. No network. |
+| `info`       | Bootstrap and print the resolved ids, cluster and counts. |
+| `schema`     | List every table and column (falls back to columns referenced by visuals). |
+| `visuals`    | List each visual and the entities/columns its query projects. |
+| `structure`  | Report → pages → visuals tree. `--raw` dumps the raw payload layout; `--json` emits the tree. |
+| `query`      | Build and run one query; print a preview and/or write CSV. |
+| `dump`       | Run every visual's query (or one whole `--entity`) to one CSV each. |
+| `replay`     | Fallback: resend `querydata` requests captured in a HAR. |
+| `har-schema` | Fallback: extract the schema from a `modelsAndExploration` captured in a HAR. |
+
+### Global options (every command)
+
+| Flag | Effect |
+|------|--------|
+| `-v`, `--verbose` | Progress messages to stderr. |
+| `-d`, `--debug`   | Wire-level diagnostics (method/URL/status/size/timing, cluster resolution, DSR dialect, pagination) to stderr, plus full tracebacks on error. Implies `-v`. |
+
+All human-readable logging goes to **stderr**, so **stdout stays clean** for data — row
+previews, CSV paths and `structure --json` can be piped without noise.
+
+### URL-command options
+
+Available on `info`, `schema`, `visuals`, `structure`, `query`, `dump`:
+
+| Flag | Effect |
+|------|--------|
+| `--cluster URL`     | Override the data-plane host (skip HTML scraping). |
+| `--no-cache`        | Ignore the cached bootstrap for this report. |
+| `--save-raw DIR`    | Save every raw `modelsAndExploration` / `conceptualschema` body to `DIR`. |
+| `--show-request`    | Echo the exact method/URL/headers/body of each request sent. |
+| `--save-request DIR`| Write each request as a JSON record under `DIR` (reusable via `query --query-file`). |
+| `--resource-key KEY`| Use `KEY` as `X-PowerBI-ResourceKey` instead of the `r=` value (also enables secure/undecodable embeds). |
+| `--model-id ID`     | Use `ID` as the `modelId` (e.g. a value lifted from a HAR). |
+
+An identity override (`--resource-key` / `--model-id`) bypasses the cache so it never
+reads or writes a context keyed by the decoded value.
+
+### `query` options
+
+| Flag | Effect |
+|------|--------|
+| `--entity T`, `--table T` | Table/entity to query. |
+| `--columns LIST` | Comma-separated columns, or `*` for all (default `*`). |
+| `--visual N`     | Run visual `N`'s own query instead (ids come from `visuals` / `structure`). |
+| `--query-file F` | Send a raw JSON body verbatim (e.g. one saved with `--save-request`). |
+| `--count N`      | Max rows to fetch. **`0` = every row** (auto-paginates). Default `1000`. |
+| `--preview N`    | Rows to print (default `5`; ignored with `--all`). |
+| `--all`          | Print every fetched row, no preview truncation. |
+| `--out FILE`     | Write **all** fetched rows to this CSV. |
+
+### `dump` options
+
+`--entity/--table`, `--count`, `--out DIR` (default `pbi_dump`), `--delay SECONDS`
+(sleep between queries, default `0.5`).
+
+## Examples
+
+```bash
+# Decode just the key (offline), e.g. to confirm a copied URL isn't truncated
+python3 pbi_public_extract.py decode "https://app.powerbi.com/view?r=eyJrIjoi..."
+
+# Verbose bootstrap
+python3 pbi_public_extract.py info "<url>" -v
+
+# Pick specific columns, see the exact request, and debug the wire
+python3 pbi_public_extract.py query "<url>" \
+    --entity Customers --columns CustomerName,Email --count 5000 --show-request -d
+
+# Everything a table holds, fully paginated, printed and saved
+python3 pbi_public_extract.py query "<url>" --entity Customers --columns '*' \
+    --count 0 --all --out customers.csv
+
+# Re-run one visual's own query by index
+python3 pbi_public_extract.py query "<url>" --visual 3 --out visual3.csv
+
+# Dump every visual to its own CSV
+python3 pbi_public_extract.py dump "<url>" --out dump/
+
+# Use a key + modelId lifted from a HAR, with the cluster given explicitly
+python3 pbi_public_extract.py query "<url>" \
+    --resource-key 'a6d6b471-...' --model-id 733100 \
+    --cluster https://wabi-us-gov-iowa-api.analysis.usgovcloudapi.net \
+    --entity "Staff Listing" --columns '*' --count 0
+```
+
+## Output
+
+- **Row previews** print to stdout as one JSON object per row.
+- **CSV** (`--out`) always contains *every* fetched row, regardless of `--preview`.
+- **`structure --json`** emits the page/visual tree as JSON for further processing.
+
+## Caching
+
+Each successful bootstrap is cached under `~/.cache/pbi_public/<resource-key>.json` so
+repeated commands against the same report skip the viewer/schema round-trips. Use
+`--no-cache` to force a refresh; identity overrides and `--cluster` bypass the cache
+automatically. `structure --raw` needs the live payload, so run it with `--no-cache` if
+the report is already cached.
+
+## HAR fallback
+
+If Power BI changes the viewer page or payload shape and the URL path stops working,
+capture a HAR from a logged-in browser session (DevTools → Network → "Save all as HAR")
+and reuse the real requests:
+
+```bash
+python3 pbi_public_extract.py har-schema --har capture.har      # schema from the capture
+python3 pbi_public_extract.py replay     --har capture.har --out dump/   # replay queries
+```
+
+`replay` accepts `--no-cookie` to strip `Cookie`/`Authorization` headers (public reports
+need neither), plus `--preview` / `--all` / `--show-request` / `--save-request`.
+
+## Troubleshooting
+
+| Symptom | Likely cause / fix |
+|---|---|
+| `r= payload is not JSON - secure (AAD) embeds do not decode offline` | The report is a **secure** embed, not publish-to-web. If you have a key, pass `--resource-key` (and usually `--cluster`). |
+| `403` with an empty body | You're on the `-redirect` host; the tool retries the `-api` host automatically. If it persists, pass `--cluster` with the `-api` form. |
+| `401` + `UnableToFindKeyInDBorCacheException` | Wrong cluster, or the key is expired/unpublished. |
+| `could not determine the cluster host` | The viewer page didn't expose `resolvedClusterUri`. Supply `--cluster`. |
+| `no inline table schema` | Expected for many reports; the tool requests `conceptualschema`, then falls back to the columns the visuals reference. Run `schema` to see what was found. |
+| Rows look like raw dicts, or counts seem wrong | Capture one response with `--save-raw` and open an issue — the DSR dialect may need a tweak. |
+| Nothing recognisable in the payload | Run `structure --raw --no-cache` to dump the real layout. |
+
+Add `-d/--debug` to any command to see exactly which requests are sent and how the server
+responds.
+
+## Limitations
+
+- **Schema completeness** depends on the report. `conceptualschema` gives the full column
+  list when available; otherwise only columns the visuals actually use are recovered.
+- **Pagination** for very large tables (`--count 0`) follows the server's DSR restart
+  token; it stops safely if the token repeats or a page errors, returning what it gathered.
+- Works only for **public "publish to web"** reports — not secure/organizational embeds,
+  which require authentication this tool does not perform.
+
+## Legal & ethics
+
+This tool reads data that the report owner has already published publicly. It performs no
+authentication bypass and no exploitation. Even so, only use it against targets you are
+explicitly authorized to test, respect the scope and rules of your engagement, and handle
+any extracted data according to your agreement and applicable law.
+
+## License
+
+MIT. See the header of `pbi_public_extract.py`.
