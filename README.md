@@ -123,6 +123,44 @@ reads or writes a context keyed by the decoded value.
 | `--preview N`    | Rows to print (default `5`; ignored with `--all`). |
 | `--all`          | Print every fetched row, no preview truncation. |
 | `--out FILE`     | Write **all** fetched rows to this CSV. |
+| `--pii`          | Scan the fetched values and keep **only** columns carrying PII. Samples `--count` rows; pair with `--columns '*'` to scan the whole entity. |
+| `--pii-kinds LIST` | Comma list of kinds to scan, or `all` (default). See the kind table below. |
+| `--pii-threshold FRAC` | Min share of a column's non-empty values that must match a kind to flag it (default `0.5`). |
+| `--pii-min-matches N`  | Min absolute matching values to flag a column (default `1`). |
+
+#### `--pii` detection
+
+Classification is **value-based**: each sampled cell is tested by a per-kind matcher, and
+a column is flagged for a kind when the share of its non-empty values matching is
+`>= --pii-threshold` with at least `--pii-min-matches` hits. Column **names** are a
+secondary signal: a name hit plus a single confirming value also flags the column, and —
+only when no rows were sampled — a name hit stands alone as an unconfirmed flag. A boolean
+like `EmailOptIn` is therefore **not** flagged on its name alone. Each finding prints its
+kind, match rate, and basis (`values` / `name+values` / `name`); output is then projected
+to the PII columns only.
+
+Matchers use structural validation, not just shape, to keep false positives down:
+
+| Kind | Detection |
+|------|-----------|
+| `email` | Address with a dotted TLD (`@handle`, `user@host` don't match). |
+| `phone` | A phone-shaped run of 7–15 digits; a bare integer only at 10–11 digits. SSN/date/decimal shapes are excluded so they don't bleed into phone. |
+| `ssn` | US `AAA-GG-SSSS` with area/group/serial validity rules. |
+| `credit_card` | 13–19 digits, **Luhn-valid**, plausible brand IIN (2–6). |
+| `iban` | Country + check digits + BBAN, **mod-97 valid**. |
+| `ip` | Valid IPv4 (octets 0–255) or IPv6 (parsed, not just shaped). |
+| `mac` | `xx:xx:xx:xx:xx:xx` / `xx-xx-...` hardware address. |
+| `nino` | UK National Insurance number (valid prefix letters). |
+| `address` | Street address (house number — optional letter — + name + suffix). |
+| `geo` | In-range `lat, long` coordinate pair. |
+| `dob`* | Column named DOB/birth + a date value. |
+| `passport`* | Column named passport + a 6–9 char alphanumeric id. |
+| `drivers_license`* | Column named licence/DL + a 5–20 char alphanumeric id. |
+| `name`* | Column named name + a person-name-shaped value. |
+
+\* Name-gated: these values are too generic to stand alone, so the kind fires only when
+the **column name** matches, corroborated by at least one value. Scope a run with e.g.
+`--pii-kinds email,phone,ssn,credit_card`.
 
 ### `dump` options
 
@@ -145,6 +183,14 @@ python3 pbi_public_extract.py query "<url>" \
 # Everything a table holds, fully paginated, printed and saved
 python3 pbi_public_extract.py query "<url>" --entity Customers --columns '*' \
     --count 0 --all --out customers.csv
+
+# Find and extract only the PII columns (emails + phones) of an entity
+python3 pbi_public_extract.py query "<url>" --entity Customers --columns '*' \
+    --pii --count 0 --all --out customers_pii.csv
+
+# Stricter PII flagging: a column must be >=90% matching values
+python3 pbi_public_extract.py query "<url>" --entity Customers --columns '*' \
+    --pii --pii-threshold 0.9
 
 # Re-run one visual's own query by index
 python3 pbi_public_extract.py query "<url>" --visual 3 --out visual3.csv

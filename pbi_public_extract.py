@@ -78,6 +78,8 @@ Examples
             --entity Customers --columns Name,Email --count 0 --all --out staff.csv
     python3 pbi_public_extract.py query     "https://app.powerbi.com/view?r=..." \
             --entity Customers --columns '*' --show-request -d
+    python3 pbi_public_extract.py query     "https://app.powerbi.com/view?r=..." \
+            --entity Customers --columns '*' --pii --count 0 --all --out pii.csv
     python3 pbi_public_extract.py dump      "https://app.powerbi.com/view?r=..." --out dump
 
 Authorized testing only: run against reports inside your engagement scope.
@@ -88,6 +90,7 @@ import argparse
 import base64
 import csv
 import gzip
+import ipaddress
 import json
 import os
 import re
@@ -134,6 +137,63 @@ POWERBI_API_BASES = {
 }
 # An r= token as it appears inside a view URL anywhere in an admin-API response body.
 R_TOKEN_RE = re.compile(r"[?&]r=([A-Za-z0-9\-_%.]+)")
+
+# ---- PII detection (query --pii) ----
+# Value matchers. Each finds a candidate inside a cell; digit/structure validation
+# (Luhn, mod-97, octet range, SSN rules, ...) happens in the detector functions so
+# plain IDs, ZIPs and version strings do not slip through.
+PII_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+# Optional +, then digits separated by the usual phone glue (space . - ( )).
+PII_PHONE_RE = re.compile(r"(?<![\w.])\+?\d[\d\s().\-]{5,}\d(?![\w])")
+PII_SSN_RE = re.compile(r"(?<!\d)(\d{3})[- ](\d{2})[- ](\d{4})(?!\d)")
+PII_CC_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?<=\d)")
+PII_IPV4_RE = re.compile(r"(?<![\w.])\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![\w.])")
+PII_IPV6_RE = re.compile(r"(?<![\w:])[0-9A-Fa-f:]{2,}:[0-9A-Fa-f:.]{2,}(?![\w])")
+PII_IBAN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2}\d{2}[A-Z0-9]{11,30}(?![A-Za-z0-9])")
+PII_MAC_RE = re.compile(r"(?<![\w:.-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![\w:-])")
+PII_NINO_RE = re.compile(
+    r"(?<![A-Za-z0-9])[ABCEGHJ-PRSTW-Z][ABCEGHJ-NPRSTW-Z]\s?\d{2}\s?\d{2}\s?\d{2}\s?[A-D]"
+    r"(?![A-Za-z0-9])", re.I)
+PII_ADDRESS_RE = re.compile(
+    r"\b\d{1,6}[A-Za-z]?\s+(?:[A-Za-z0-9.'\-]+\s+){0,4}"
+    r"(?:Street|St|Avenue|Ave|Boulevard|Blvd|Road|Rd|Lane|Ln|Drive|Dr|Court|Ct|Place|Pl|"
+    r"Square|Sq|Terrace|Ter|Way|Parkway|Pkwy|Highway|Hwy|Circle|Cir|Trail|Trl|Close|"
+    r"Crescent|Cres|Walk|Row|Alley|Plaza)\b\.?", re.I)
+# A comma-joined coordinate pair; the pair shape (two signed decimals) is what tells geo
+# apart from a lone decimal such as a price, so 2 fractional digits is enough.
+PII_GEO_RE = re.compile(r"(?<![\d.])(-?\d{1,3}\.\d{2,})\s*,\s*(-?\d{1,3}\.\d{2,})(?![\d.])")
+# Disqualifiers so a phone match does not also fire on an SSN, a date, or a decimal.
+PII_PHONE_NOT_RE = re.compile(
+    r"\d{3}[- ]\d{2}[- ]\d{4}"                               # SSN shape
+    r"|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}"  # date shape
+    r"|[+]?\d+\.\d+")                                        # single-dot decimal
+PII_DATE_RE = re.compile(
+    r"(?<![\d/])(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})(?![\d/])")
+
+# Column-name hints. A secondary signal only: a name hit plus one confirming value flags
+# a column, and (for name-only kinds like dob/passport/name, whose values are too generic
+# to stand alone) a name hit is *required*. A boolean "EmailOptIn" is never flagged on
+# name alone because a confirming value must also be present.
+PII_EMAIL_NAME_RE = re.compile(r"e[\-_ ]?mail", re.I)
+PII_PHONE_NAME_RE = re.compile(
+    r"(?:\bphone\b|\bmobile\b|\bcell(?:phone)?\b|\btel(?:ephone)?\b|\bfax\b|"
+    r"\bmsisdn\b|\bwhatsapp\b)", re.I)
+PII_SSN_NAME_RE = re.compile(r"\bssn\b|social\s*security|\bsin\b", re.I)
+PII_CC_NAME_RE = re.compile(
+    r"credit\s*card|debit\s*card|\bcard\s*(?:no|num|number|#)|\bpan\b|\bccnum", re.I)
+PII_IBAN_NAME_RE = re.compile(r"\biban\b|bank\s*account|account\s*(?:no|num|number)", re.I)
+PII_IP_NAME_RE = re.compile(r"\bip\b|ip[\s_]*addr|ipv4|ipv6|\bclient\s*ip\b", re.I)
+PII_MAC_NAME_RE = re.compile(r"\bmac\b|mac[\s_]*addr|hardware\s*addr", re.I)
+PII_NINO_NAME_RE = re.compile(r"\bnino\b|national\s*insurance|\bni\s*(?:no|number)\b", re.I)
+PII_ADDRESS_NAME_RE = re.compile(r"address|\bstreet\b|\baddr\b|mailing|\bcity\b|postal", re.I)
+PII_GEO_NAME_RE = re.compile(
+    r"lat(?:itude)?\b|long(?:itude)?\b|\blng\b|coordinates?|\bgeo\b|\bgps\b", re.I)
+PII_DOB_NAME_RE = re.compile(r"\bdob\b|birth|\bborn\b|d\.?o\.?b", re.I)
+PII_PASSPORT_NAME_RE = re.compile(r"passport", re.I)
+PII_DL_NAME_RE = re.compile(r"driver|licen[cs]e|\bdln\b|\bdl\s*(?:no|num|number)\b", re.I)
+PII_NAME_NAME_RE = re.compile(
+    r"\b(?:full\s*name|first\s*name|last\s*name|sur\s*name|given\s*name|"
+    r"middle\s*name|legal\s*name|name)\b", re.I)
 
 
 # ============================================================ logging / verbosity
@@ -1318,6 +1378,239 @@ def rows_and_restart_token(response: dict) -> tuple[list[str], list[list], Any]:
     return columns, rows, restart_token
 
 
+# ============================================================ PII detection
+def looks_like_phone(value: str) -> bool:
+    """True if `value` contains a phone-shaped run of 7-15 digits.
+
+    A bare integer is only accepted at 10-11 digits (US/E.164 national length); any
+    other length needs a '+' prefix or separator glue to qualify, which keeps 5- and
+    8-digit record IDs out of the phone bucket."""
+    for candidate in PII_PHONE_RE.findall(value):
+        candidate = candidate.strip()
+        if PII_DATE_RE.search(candidate):
+            continue  # a date/timestamp swallowed into the run - not a phone
+        if PII_PHONE_NOT_RE.fullmatch(candidate):
+            continue  # an SSN or a plain decimal - not a phone
+        digits = re.sub(r"\D", "", candidate)
+        if not 7 <= len(digits) <= 15:
+            continue
+        has_shape = any(ch in candidate for ch in "+ .-()")
+        if has_shape or len(digits) in (10, 11):
+            return True
+    return False
+
+
+def _luhn_ok(digits: str) -> bool:
+    """Luhn (mod-10) checksum - the gate that separates a real PAN from any digit run."""
+    total, parity = 0, len(digits) % 2
+    for position, char in enumerate(digits):
+        digit = ord(char) - 48
+        if position % 2 == parity:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        total += digit
+    return total % 10 == 0
+
+
+def looks_like_credit_card(value: str) -> bool:
+    """True if `value` holds a 13-19 digit, Luhn-valid PAN with a plausible brand IIN."""
+    for match in PII_CC_RE.finditer(value):
+        digits = re.sub(r"\D", "", match.group())
+        if 13 <= len(digits) <= 19 and digits[0] in "23456" and _luhn_ok(digits):
+            return True
+    return False
+
+
+def looks_like_ssn(value: str) -> bool:
+    """True if `value` holds a structurally valid US SSN (AAA-GG-SSSS, '-' or space)."""
+    for area, group, serial in PII_SSN_RE.findall(value):
+        if area in ("000", "666") or area[0] == "9":
+            continue
+        if group == "00" or serial == "0000":
+            continue
+        return True
+    return False
+
+
+def looks_like_ip(value: str) -> bool:
+    """True if `value` holds a valid IPv4 or IPv6 address."""
+    for candidate in PII_IPV4_RE.findall(value):
+        parts = candidate.split(".")
+        if all(part.isdigit() and 0 <= int(part) <= 255 for part in parts):
+            return True
+    for candidate in PII_IPV6_RE.findall(value):
+        try:
+            ipaddress.ip_address(candidate)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _iban_ok(iban: str) -> bool:
+    """ISO 13616 mod-97 check (==1) after the standard head-to-tail rotation."""
+    rotated = iban[4:] + iban[:4]
+    try:
+        numeric = "".join(str(int(ch, 36)) for ch in rotated)
+    except ValueError:
+        return False
+    return int(numeric) % 97 == 1
+
+
+def looks_like_iban(value: str) -> bool:
+    """True if `value` holds a mod-97-valid IBAN (spaces ignored)."""
+    for candidate in PII_IBAN_RE.findall(value.replace(" ", "")):
+        if _iban_ok(candidate):
+            return True
+    return False
+
+
+def looks_like_mac(value: str) -> bool:
+    return bool(PII_MAC_RE.search(value))
+
+
+def looks_like_nino(value: str) -> bool:
+    return bool(PII_NINO_RE.search(value))
+
+
+def looks_like_address(value: str) -> bool:
+    return bool(PII_ADDRESS_RE.search(value))
+
+
+def looks_like_geo(value: str) -> bool:
+    """True if `value` holds an in-range 'lat, long' coordinate pair."""
+    for lat, lon in PII_GEO_RE.findall(value):
+        if abs(float(lat)) <= 90 and abs(float(lon)) <= 180:
+            return True
+    return False
+
+
+def looks_like_date(value: str) -> bool:
+    return bool(PII_DATE_RE.search(value))
+
+
+def _looks_like_person_name(value: str) -> bool:
+    """A corroborating check for name-gated 'name' columns: letters plus the usual name
+    punctuation, no digits. Only consulted when the column NAME already says 'name'."""
+    stripped = value.strip()
+    return (1 < len(stripped) <= 60
+            and bool(re.fullmatch(r"[^\W\d_][\w'’.\- ]{1,59}", stripped, re.UNICODE))
+            and not any(ch.isdigit() for ch in stripped))
+
+
+def _alnum_id_matcher(lo: int, hi: int):
+    """Corroborating check for name-gated id columns (passport/licence): a single
+    alphanumeric token of length lo..hi that contains at least one digit."""
+    pattern = re.compile(r"[A-Za-z0-9]{%d,%d}" % (lo, hi))
+    def matcher(value: str) -> bool:
+        token = value.strip()
+        return bool(pattern.fullmatch(token)) and any(ch.isdigit() for ch in token)
+    return matcher
+
+
+# Registry of every PII kind --pii can flag. `value` tests a single cell; `name` is the
+# column-name hint; `name_required` marks kinds whose values are too generic to stand on
+# their own (a date, a name, a short id), so they fire only when the column name says so.
+PII_DETECTORS: dict[str, dict] = {
+    "email":           {"value": lambda v: bool(PII_EMAIL_RE.search(v)),
+                        "name": PII_EMAIL_NAME_RE, "name_required": False},
+    "phone":           {"value": looks_like_phone,
+                        "name": PII_PHONE_NAME_RE, "name_required": False},
+    "ssn":             {"value": looks_like_ssn,
+                        "name": PII_SSN_NAME_RE, "name_required": False},
+    "credit_card":     {"value": looks_like_credit_card,
+                        "name": PII_CC_NAME_RE, "name_required": False},
+    "iban":            {"value": looks_like_iban,
+                        "name": PII_IBAN_NAME_RE, "name_required": False},
+    "ip":              {"value": looks_like_ip,
+                        "name": PII_IP_NAME_RE, "name_required": False},
+    "mac":             {"value": looks_like_mac,
+                        "name": PII_MAC_NAME_RE, "name_required": False},
+    "nino":            {"value": looks_like_nino,
+                        "name": PII_NINO_NAME_RE, "name_required": False},
+    "address":         {"value": looks_like_address,
+                        "name": PII_ADDRESS_NAME_RE, "name_required": False},
+    "geo":             {"value": looks_like_geo,
+                        "name": PII_GEO_NAME_RE, "name_required": False},
+    "dob":             {"value": looks_like_date,
+                        "name": PII_DOB_NAME_RE, "name_required": True},
+    "passport":        {"value": _alnum_id_matcher(6, 9),
+                        "name": PII_PASSPORT_NAME_RE, "name_required": True},
+    "drivers_license": {"value": _alnum_id_matcher(5, 20),
+                        "name": PII_DL_NAME_RE, "name_required": True},
+    "name":            {"value": _looks_like_person_name,
+                        "name": PII_NAME_NAME_RE, "name_required": True},
+}
+
+PII_KINDS = tuple(PII_DETECTORS)
+
+
+def detect_pii_columns(columns: list[str], rows: list[list], threshold: float = 0.5,
+                       min_matches: int = 1,
+                       kinds: list[str] | None = None) -> list[dict]:
+    """Classify which columns carry PII, scanning the fetched values.
+
+    For a value-based kind (email, phone, ssn, credit_card, iban, ip, mac, nino, address,
+    geo), a column is flagged when the share of its non-empty values matching is
+    >= `threshold` with >= `min_matches` absolute hits; a column-name hint also flags it
+    on a single confirming value. Name-gated kinds (dob, passport, drivers_license, name)
+    fire only when the column name matches, corroborated by one value (or, when no rows
+    were sampled, name-only). Returns one dict per (column, kind):
+    {index, name, kind, rate, matches, total, basis}, column order preserved. `basis` is
+    'values', 'name+values', or 'name'. `kinds` limits the scan (default: every kind)."""
+    selected = list(kinds) if kinds else list(PII_KINDS)
+    findings: list[dict] = []
+    for index, name in enumerate(columns):
+        values = [str(row[index]) for row in rows
+                  if index < len(row) and row[index] not in (None, "")]
+        total = len(values)
+        name_text = str(name)
+        for kind in selected:
+            detector = PII_DETECTORS[kind]
+            name_hit = bool(detector["name"] and detector["name"].search(name_text))
+            if detector["name_required"] and not name_hit:
+                continue  # generic-valued kinds never fire on values alone
+            value_fn = detector["value"]
+            matches = sum(1 for value in values if value_fn(value)) if value_fn else 0
+            rate = (matches / total) if total else 0.0
+            if total == 0:
+                if name_hit:
+                    findings.append({"index": index, "name": name_text, "kind": kind,
+                                     "rate": 0.0, "matches": 0, "total": 0, "basis": "name"})
+                continue
+            strong = (not detector["name_required"]
+                      and rate >= threshold and matches >= min_matches)
+            name_confirmed = name_hit and matches >= 1
+            if strong or name_confirmed:
+                basis = "name+values" if (name_hit and matches) else (
+                    "name" if name_hit else "values")
+                findings.append({"index": index, "name": name_text, "kind": kind,
+                                 "rate": rate, "matches": matches, "total": total,
+                                 "basis": basis})
+    return findings
+
+
+def _resolve_pii_kinds(spec: str | None) -> list[str]:
+    """Parse --pii-kinds (comma list, or 'all'/None) into validated kind names."""
+    if not spec or spec.strip().lower() == "all":
+        return list(PII_KINDS)
+    requested = [part.strip().lower() for part in spec.split(",") if part.strip()]
+    unknown = [kind for kind in requested if kind not in PII_DETECTORS]
+    if unknown:
+        raise SystemExit(f"[x] unknown --pii-kinds {unknown}; choose from: {', '.join(PII_KINDS)}")
+    # Preserve registry order, drop duplicates.
+    return [kind for kind in PII_KINDS if kind in requested]
+
+
+def project_columns(columns: list[str], rows: list[list],
+                    keep: list[int]) -> tuple[list[str], list[list]]:
+    """Reduce (columns, rows) to only the column indices in `keep`, preserving order."""
+    new_columns = [columns[i] for i in keep]
+    new_rows = [[row[i] if i < len(row) else None for i in keep] for row in rows]
+    return new_columns, new_rows
+
+
 # ============================================================ output helpers
 def write_csv(path: str, columns: list, rows: list[list]) -> str:
     """Write columns + rows to a UTF-8 CSV, creating parent directories as needed."""
@@ -1646,6 +1939,10 @@ def _run_query_source(context: ReportContext, args: argparse.Namespace,
 def cmd_query(args: argparse.Namespace) -> None:
     """query: run one query and print/write the rows. Source is one of --query-file,
     --visual N, or --entity (+--columns)."""
+    # Validate --pii-kinds before any network round-trip so a typo fails fast.
+    pii_kinds = _resolve_pii_kinds(getattr(args, "pii_kinds", None)) \
+        if getattr(args, "pii", False) else None
+
     context = report_context_from_args(args)
     show_request = getattr(args, "show_request", False)
     save_request = getattr(args, "save_request", None)
@@ -1654,6 +1951,31 @@ def cmd_query(args: argparse.Namespace) -> None:
 
     if not columns:
         raise SystemExit("[x] response carried no rows")
+
+    if getattr(args, "pii", False):
+        kinds = pii_kinds
+        findings = detect_pii_columns(columns, rows, threshold=args.pii_threshold,
+                                      min_matches=args.pii_min_matches, kinds=kinds)
+        if not findings:
+            print(f"[+] PII scan ({', '.join(kinds)}) over {len(columns)} column(s), "
+                  f"{len(rows)} row(s) sampled: nothing flagged at >= {args.pii_threshold:.0%} "
+                  "(tune with --pii-threshold / sample more with --count).")
+            return
+        print(f"[+] PII scan ({', '.join(kinds)}) over {len(columns)} column(s), "
+              f"{len(rows)} row(s) sampled:")
+        for finding in findings:
+            if finding["total"]:
+                detail = f"{finding['rate']:.0%} of {finding['total']} ({finding['basis']})"
+            else:
+                detail = f"name match only, no rows sampled ({finding['basis']})"
+            print(f"    {finding['kind']:<16} {finding['name']}  [{detail}]")
+        keep: list[int] = []
+        for finding in findings:  # one column can carry two kinds; keep it once
+            if finding["index"] not in keep:
+                keep.append(finding["index"])
+        columns, rows = project_columns(columns, rows, keep)
+        print(f"[+] displaying {len(columns)} PII column(s) only")
+
     print(f"[+] {len(rows)} row(s), {len(columns)} column(s): {', '.join(map(str, columns))[:200]}")
     limit = len(rows) if getattr(args, "all", False) else args.preview
     print_rows(rows, columns, limit)
@@ -2072,6 +2394,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--preview", type=int, default=5, help="rows to print (ignored with --all)")
     sub.add_argument("--all", action="store_true", help="print every fetched row, no preview truncation")
     sub.add_argument("--out", help="write all rows to this CSV")
+    sub.add_argument("--pii", action="store_true",
+                     help="scan fetched values and keep only columns carrying PII "
+                          "(samples --count rows; pair with --columns '*' to scan the whole entity)")
+    sub.add_argument("--pii-kinds", metavar="LIST", default="all",
+                     help="comma list of kinds to scan, or 'all' (default). Choices: "
+                          + ", ".join(PII_KINDS))
+    sub.add_argument("--pii-threshold", type=float, default=0.5, metavar="FRAC",
+                     help="min share of non-empty values that must match to flag a column (default 0.5)")
+    sub.add_argument("--pii-min-matches", type=int, default=1, metavar="N",
+                     help="min absolute matching values to flag a column (default 1)")
     sub.set_defaults(fn=cmd_query)
 
     sub = subparsers.add_parser("dump", parents=[shared], help="run every visual's query to CSV")
