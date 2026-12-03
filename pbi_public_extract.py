@@ -1637,6 +1637,13 @@ def project_columns(columns: list[str], rows: list[list],
     return new_columns, new_rows
 
 
+def drop_null_columns(columns: list[str], rows: list[list]) -> tuple[list[str], list[list]]:
+    """Drop columns that are null/empty in every row (--no-nulls)."""
+    keep = [j for j in range(len(columns))
+            if any(j < len(row) and row[j] not in (None, "") for row in rows)]
+    return project_columns(columns, rows, keep)
+
+
 def find_name_columns(columns: list[str]) -> list[int]:
     """Indices of person-name columns, to attach the PII owner's name to each row.
 
@@ -1852,11 +1859,15 @@ def write_csv(path: str, columns: list, rows: list[list]) -> str:
     return path
 
 
-def print_rows(rows: list[list], columns: list, limit: int) -> None:
+def print_rows(rows: list[list], columns: list, limit: int, omit_nulls: bool = False) -> None:
     """Print up to `limit` rows as JSON objects, then a '... N more' line if truncated.
-    Pass limit >= len(rows) (e.g. via --all) to print everything."""
+    Pass limit >= len(rows) (e.g. via --all) to print everything. With `omit_nulls`, keys
+    whose value is null/empty are left out of each object."""
     for row in rows[:limit]:
-        print("   " + json.dumps(dict(zip(columns, row)), ensure_ascii=False, default=str))
+        obj = dict(zip(columns, row))
+        if omit_nulls:
+            obj = {key: value for key, value in obj.items() if value not in (None, "")}
+        print("   " + json.dumps(obj, ensure_ascii=False, default=str))
     if len(rows) > limit:
         print(f"   ... {len(rows) - limit} more")
 
@@ -2249,9 +2260,16 @@ def cmd_query(args: argparse.Namespace) -> None:
             rows = mask_pii_rows(rows, col_kinds)
             print("[+] evidence: PII values masked in place (every cell kept)")
 
+    no_nulls = getattr(args, "no_nulls", False)
+    if no_nulls:
+        before = len(columns)
+        columns, rows = drop_null_columns(columns, rows)
+        if len(columns) < before:
+            print(f"[+] --no-nulls: dropped {before - len(columns)} all-null column(s)")
+
     print(f"[+] {len(rows)} row(s), {len(columns)} column(s): {', '.join(map(str, columns))[:200]}")
     limit = len(rows) if getattr(args, "all", False) else args.preview
-    print_rows(rows, columns, limit)
+    print_rows(rows, columns, limit, omit_nulls=no_nulls)
     if args.count and args.count > 0 and len(rows) >= args.count:
         print(f"[!] stopped at the --count {args.count} cap; more rows may exist. "
               "Use --count 0 to fetch every row.")
@@ -2689,6 +2707,8 @@ def build_parser() -> argparse.ArgumentParser:
                           "email -> jo***@domain, phone -> XXX-XXX-6604). Implies --pii")
     sub.add_argument("--pii-no-name", action="store_true",
                      help="do not attach the entity's name column to each PII row")
+    sub.add_argument("--no-nulls", action="store_true",
+                     help="drop all-null columns and omit null/empty fields from the output rows")
     sub.set_defaults(fn=cmd_query)
 
     sub = subparsers.add_parser("dump", parents=[shared], help="run every visual's query to CSV")

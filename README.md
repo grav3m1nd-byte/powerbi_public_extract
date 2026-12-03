@@ -131,6 +131,7 @@ reads or writes a context keyed by the decoded value.
 | `--pii-raw`      | Keep every cell of the flagged columns instead of blanking the non-PII values and dropping empty rows. |
 | `--evidence`     | Redact the PII for reports — show only a non-identifying fragment of each value (implies `--pii`). |
 | `--pii-no-name`  | Don't attach the entity's name column to each PII row. |
+| `--no-nulls`     | Drop all-null columns and omit null/empty fields from the output rows (and the CSV's dead columns). |
 
 #### Name attribution
 
