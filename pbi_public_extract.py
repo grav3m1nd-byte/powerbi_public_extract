@@ -48,8 +48,14 @@ Commands
     query     --url U --entity T ...  build + run a query (see --help)
     dump      --url U                 run every visual's query, one CSV each
     discover  [urls] --tenant ID ...  group/validate candidate resource keys by tenant
+    tenant    --token T               list the tenant's publish-to-web reports (admin token)
     replay    --har F                 fallback: replay captured querydata requests
     har-schema --har F                fallback: schema from a captured HAR
+
+Note: there is no anonymous way to enumerate a tenant's resource keys - they are
+unguessable GUIDs and the public data plane offers no listing. `discover` groups keys you
+supply (OSINT); `tenant` uses the authenticated Power BI Admin REST API and needs a
+tenant-admin bearer token.
 
 Global options (every command)
     -v / --verbose    progress messages to stderr
@@ -119,6 +125,15 @@ RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 # querydata windows each response; these bound the fetch-everything pagination loop.
 DEFAULT_PAGE_SIZE = 30000
 MAX_PAGES = 100000
+
+# Power BI REST API base per national cloud, for the authenticated `tenant` command.
+POWERBI_API_BASES = {
+    "commercial": "https://api.powerbi.com",
+    "gov": "https://api.powerbigov.us",
+    "china": "https://api.powerbi.cn",
+}
+# An r= token as it appears inside a view URL anywhere in an admin-API response body.
+R_TOKEN_RE = re.compile(r"[?&]r=([A-Za-z0-9\-_%.]+)")
 
 
 # ============================================================ logging / verbosity
@@ -1814,6 +1829,93 @@ def cmd_discover(args: argparse.Namespace) -> None:
         print(f"[+] wrote {args.out}")
 
 
+# ============================================================ tenant (admin API)
+# The anonymous data plane offers no way to list a tenant's publish-to-web reports or
+# their resource keys. The authenticated Power BI Admin REST API does: this is the
+# supported, authorized route for an assessor who holds (or is given) an admin token.
+def _resource_keys_in(artifact: dict) -> list[tuple[str, Optional[str]]]:
+    """(resource_key, tenant_id) pairs found in any view URL inside an admin-API artifact.
+
+    The publishedToWeb list does not guarantee a view URL per item and its exact field
+    names vary, so scan the whole serialized object and decode every r= token present."""
+    pairs, seen = [], set()
+    for token in R_TOKEN_RE.findall(json.dumps(artifact)):
+        try:
+            decoded = decode_resource_param(urllib.parse.unquote(token))
+        except SystemExit:
+            continue  # secure embed or junk
+        key = decoded.get("k")
+        if key and key not in seen:
+            seen.add(key)
+            pairs.append((key, decoded.get("t")))
+    return pairs
+
+
+def fetch_published_to_web(api_base: str, token: str) -> list[dict]:
+    """Page the Power BI Admin REST 'widelySharedArtifacts/publishedToWeb' list.
+    Requires a bearer token for a Fabric/Power BI admin (or Tenant.Read.All)."""
+    url = f"{api_base}/v1.0/myorg/admin/widelySharedArtifacts/publishedToWeb"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    artifacts: list[dict] = []
+    seen_pages: set[str] = set()
+    while url and url not in seen_pages:
+        seen_pages.add(url)
+        log_progress(f"[*] GET {url}")
+        status, _, text = http_request("GET", url, headers=headers)
+        if status in (401, 403):
+            raise SystemExit(f"[x] admin API HTTP {status}: the token lacks Power BI admin "
+                             "scope (needs a Fabric/Power BI admin or Tenant.Read.All).")
+        if status != 200:
+            raise SystemExit(f"[x] admin API HTTP {status}\n    {text.strip()[:400]}")
+        payload = parse_json_lenient(text) or {}
+        artifacts.extend(payload.get("PublishedToWebArtifacts")
+                         or payload.get("publishedToWebArtifacts")
+                         or payload.get("value") or [])
+        url = payload.get("continuationUri") or payload.get("ContinuationUri")
+    return artifacts
+
+
+def cmd_tenant(args: argparse.Namespace) -> None:
+    """tenant: enumerate the tenant's publish-to-web reports via the authenticated admin API.
+
+    This is the only way to list a tenant's publish-to-web artifacts - the anonymous data
+    plane exposes no such listing. A resource key is shown when the admin response carries
+    the report's view URL; otherwise the item is flagged (retrieve its embed code to get
+    the key)."""
+    api_base = (args.api_base or POWERBI_API_BASES[args.cloud]).rstrip("/")
+    artifacts = fetch_published_to_web(api_base, args.token)
+    log_progress(f"[*] {len(artifacts)} publish-to-web artifact(s) returned")
+
+    if args.raw:
+        print(json.dumps(artifacts, indent=2, ensure_ascii=False))
+        return
+
+    rows = []
+    want_tenant = (args.tenant or "").lower()
+    for artifact in artifacts:
+        name = (artifact.get("displayName") or artifact.get("name")
+                or artifact.get("artifactId") or "")
+        report_id = artifact.get("reportId") or artifact.get("artifactId") or ""
+        keys = _resource_keys_in(artifact) or [("", artifact.get("tenantId"))]
+        for key, tenant in keys:
+            if want_tenant and (tenant or "").lower() != want_tenant:
+                continue
+            rows.append([name, report_id, key, tenant or "", artifact.get("webUrl") or ""])
+
+    scope = f" in tenant {args.tenant}" if args.tenant else ""
+    print(f"[+] {len(rows)} publish-to-web report(s){scope}")
+    for name, report_id, key, _tenant, _url in rows:
+        display = (name or "(unnamed)")[:42]
+        print(f"  {display:42}  key={key or '(not in admin list)'}  report={report_id}")
+    missing = sum(1 for r in rows if not r[2])
+    if missing:
+        print(f"\n[!] {missing} report(s) had no view URL in the admin response, so no "
+              "resource key could be read. Retrieve the embed code for those to get the key.")
+    if args.out:
+        write_csv(args.out, ["name", "reportId", "resourceKey", "tenantId", "webUrl"], rows)
+        print(f"[+] wrote {args.out}")
+
+
 # ============================================================ commands (HAR fallback)
 # When the viewer page or payload has changed shape, a HAR captured from a real browser
 # session still contains the exact requests/responses; these commands reuse them.
@@ -1993,6 +2095,18 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--json", action="store_true", help="emit grouped results as JSON")
     sub.add_argument("--out", metavar="FILE", help="write results to CSV")
     sub.set_defaults(fn=cmd_discover)
+
+    sub = subparsers.add_parser("tenant", parents=[shared],
+                                help="list the tenant's publish-to-web reports (needs an admin token)")
+    sub.add_argument("--token", required=True, metavar="BEARER",
+                     help="AAD bearer token for a Fabric/Power BI admin (Tenant.Read.All)")
+    sub.add_argument("--cloud", choices=list(POWERBI_API_BASES), default="commercial",
+                     help="national cloud (default: commercial)")
+    sub.add_argument("--api-base", metavar="URL", help="override the Power BI API base URL")
+    sub.add_argument("--tenant", metavar="ID", help="keep only reports whose decoded tenant id matches")
+    sub.add_argument("--raw", action="store_true", help="print the raw admin-API JSON")
+    sub.add_argument("--out", metavar="FILE", help="write results to CSV")
+    sub.set_defaults(fn=cmd_tenant)
 
     sub = subparsers.add_parser("replay", parents=[shared], help="replay querydata requests from a HAR")
     sub.add_argument("--har", required=True)
