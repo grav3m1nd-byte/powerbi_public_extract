@@ -129,9 +129,17 @@ reads or writes a context keyed by the decoded value.
 | `--pii-threshold FRAC` | Optional: require this share of a column's non-empty values to match before keeping it (default `0.0` = keep any column that has PII). |
 | `--pii-min-matches N`  | Min absolute matching values to keep a column (default `1`). |
 | `--pii-raw`      | Keep every cell of the flagged columns instead of blanking the non-PII values and dropping empty rows. |
-| `--evidence`     | Redact the PII for reports — show only a non-identifying fragment of each value (implies `--pii`). |
+| `--evidence`     | Redact PII in place for reports — show only a non-identifying fragment of each value. Keeps **every** row and column; combine with `--pii` to also restrict to the PII columns. |
 | `--pii-no-name`  | Don't attach the entity's name column to each PII row. |
-| `--no-nulls`     | Drop all-null columns and omit null/empty fields from the output rows (and the CSV's dead columns). |
+| `--no-nulls`     | Drop all-null columns and omit null/empty fields from the output rows (and the CSV's dead columns). Keeps every row. |
+
+#### How `--pii`, `--evidence` and `--no-nulls` combine
+
+- `--pii` — **extraction**: restrict the output to the PII columns, show only valid-PII cells, drop rows with no PII, attach the owner's name.
+- `--evidence` — **redaction**: keep every row and column, mask any PII value in place. Narrows to PII columns only when combined with `--pii`.
+- `--no-nulls` — **cleanup**: keep every row, drop all-null columns, omit null fields. Composes with either of the above.
+
+So `query … --evidence --no-nulls` pulls the whole table, masks any PII, and strips nulls — without dropping non-PII rows.
 
 #### Name attribution
 

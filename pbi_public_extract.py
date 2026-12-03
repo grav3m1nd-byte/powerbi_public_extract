@@ -2184,11 +2184,14 @@ def _run_query_source(context: ReportContext, args: argparse.Namespace,
 def cmd_query(args: argparse.Namespace) -> None:
     """query: run one query and print/write the rows. Source is one of --query-file,
     --visual N, or --entity (+--columns)."""
-    # --evidence implies the PII scan (it redacts the PII the scan finds).
+    # --pii is the extraction mode (restrict to PII columns, drop non-PII rows). --evidence
+    # is a redaction modifier over the FULL result (mask PII in place, keep every row/column);
+    # it only narrows the output when combined with --pii. Both need the kind scan.
     evidence = getattr(args, "evidence", False)
-    pii_on = getattr(args, "pii", False) or evidence
+    pii_extract = getattr(args, "pii", False)
     # Validate --pii-kinds before any network round-trip so a typo fails fast.
-    pii_kinds = _resolve_pii_kinds(getattr(args, "pii_kinds", None)) if pii_on else None
+    pii_kinds = (_resolve_pii_kinds(getattr(args, "pii_kinds", None))
+                 if (pii_extract or evidence) else None)
 
     context = report_context_from_args(args)
     show_request = getattr(args, "show_request", False)
@@ -2200,7 +2203,7 @@ def cmd_query(args: argparse.Namespace) -> None:
     if not columns:
         raise SystemExit("[x] response carried no rows")
 
-    if pii_on:
+    if pii_extract:
         kinds = pii_kinds
         findings = detect_pii_columns(columns, rows, threshold=args.pii_threshold,
                                       min_matches=args.pii_min_matches, kinds=kinds)
@@ -2259,6 +2262,18 @@ def cmd_query(args: argparse.Namespace) -> None:
             # Keep every cell (--pii-raw) but still redact the PII ones.
             rows = mask_pii_rows(rows, col_kinds)
             print("[+] evidence: PII values masked in place (every cell kept)")
+
+    elif evidence:
+        # Redact-everything mode: keep ALL columns and ALL rows, mask any PII in place.
+        findings = detect_pii_columns(columns, rows, threshold=args.pii_threshold,
+                                      min_matches=args.pii_min_matches, kinds=pii_kinds)
+        col_kinds_full: list[set[str]] = [set() for _ in columns]
+        for finding in findings:
+            col_kinds_full[finding["index"]].add(finding["kind"])
+        rows = mask_pii_rows(rows, col_kinds_full)
+        masked_cols = sum(1 for kinds in col_kinds_full if kinds)
+        print(f"[+] evidence: masked PII in {masked_cols}/{len(columns)} column(s); "
+              f"all {len(columns)} column(s) and {len(rows)} row(s) kept")
 
     no_nulls = getattr(args, "no_nulls", False)
     if no_nulls:
@@ -2703,8 +2718,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="keep every cell of the flagged columns instead of blanking the "
                           "non-PII values (codes/placeholders) and dropping empty rows")
     sub.add_argument("--evidence", action="store_true",
-                     help="redact the PII for reports: show only a fragment (SSN -> XXX-XX-1234, "
-                          "email -> jo***@domain, phone -> XXX-XXX-6604). Implies --pii")
+                     help="redact PII in place for reports, keeping every row/column (SSN -> "
+                          "XXX-XX-1234, email -> jo***@domain, phone -> XXX-XXX-6604). Combine "
+                          "with --pii to also restrict to PII columns")
     sub.add_argument("--pii-no-name", action="store_true",
                      help="do not attach the entity's name column to each PII row")
     sub.add_argument("--no-nulls", action="store_true",
