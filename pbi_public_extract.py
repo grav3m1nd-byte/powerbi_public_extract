@@ -1361,11 +1361,19 @@ def rows_from_response(response: dict) -> tuple[list[str], list[list]]:
         if not cell_stream:
             continue
 
-        # derive keys from the inline "S" schema when the descriptor carried none
-        if not column_keys and isinstance(cell_stream[0], dict) \
-                and isinstance(cell_stream[0].get("S"), list):
-            column_keys = [s.get("N") for s in cell_stream[0]["S"] if isinstance(s, dict)]
-            column_names = column_names or column_keys
+        # The inline "S" schema (first row object) carries the per-column value-dict name
+        # (DN) keyed by the column's G-name; descriptor.Select omits it, so without this the
+        # dictionary-encoded columns come back as their raw integer codes.
+        schema_item = next((item for item in cell_stream
+                            if isinstance(item, dict) and isinstance(item.get("S"), list)), None)
+        if schema_item:
+            if not column_keys:
+                column_keys = [s.get("N") for s in schema_item["S"] if isinstance(s, dict)]
+                column_names = column_names or column_keys
+            dn_by_key = {s.get("N"): (s.get("DN") or s.get("dn"))
+                         for s in schema_item["S"] if isinstance(s, dict)}
+            dict_names = [dn_by_key.get(key) or (dict_names[i] if i < len(dict_names) else None)
+                          for i, key in enumerate(column_keys)]
 
         is_row_object = any(
             isinstance(item, dict)
@@ -1642,6 +1650,21 @@ def drop_null_columns(columns: list[str], rows: list[list]) -> tuple[list[str], 
     keep = [j for j in range(len(columns))
             if any(j < len(row) and row[j] not in (None, "") for row in rows)]
     return project_columns(columns, rows, keep)
+
+
+def row_has_real_value(row: list) -> bool:
+    """True if the row holds at least one real value - a non-null that is not a bare
+    integer. A row of only integers is unresolved Power BI dictionary codes (no real
+    data); used by --drop-coded-rows to filter those out."""
+    for value in row:
+        if value in (None, ""):
+            continue
+        if isinstance(value, bool):          # bool is a real value, not a code
+            return True
+        if isinstance(value, int):           # bare integer = unresolved dictionary index
+            continue
+        return True                          # string / float / other = real data
+    return False
 
 
 def find_name_columns(columns: list[str]) -> list[int]:
@@ -2184,11 +2207,14 @@ def _run_query_source(context: ReportContext, args: argparse.Namespace,
 def cmd_query(args: argparse.Namespace) -> None:
     """query: run one query and print/write the rows. Source is one of --query-file,
     --visual N, or --entity (+--columns)."""
-    # --evidence implies the PII scan (it redacts the PII the scan finds).
+    # --pii is the extraction mode (restrict to PII columns, drop non-PII rows). --evidence
+    # is a redaction modifier over the FULL result (mask PII in place, keep every row/column);
+    # it only narrows the output when combined with --pii. Both need the kind scan.
     evidence = getattr(args, "evidence", False)
-    pii_on = getattr(args, "pii", False) or evidence
+    pii_extract = getattr(args, "pii", False)
     # Validate --pii-kinds before any network round-trip so a typo fails fast.
-    pii_kinds = _resolve_pii_kinds(getattr(args, "pii_kinds", None)) if pii_on else None
+    pii_kinds = (_resolve_pii_kinds(getattr(args, "pii_kinds", None))
+                 if (pii_extract or evidence) else None)
 
     context = report_context_from_args(args)
     show_request = getattr(args, "show_request", False)
@@ -2200,7 +2226,7 @@ def cmd_query(args: argparse.Namespace) -> None:
     if not columns:
         raise SystemExit("[x] response carried no rows")
 
-    if pii_on:
+    if pii_extract:
         kinds = pii_kinds
         findings = detect_pii_columns(columns, rows, threshold=args.pii_threshold,
                                       min_matches=args.pii_min_matches, kinds=kinds)
@@ -2259,6 +2285,24 @@ def cmd_query(args: argparse.Namespace) -> None:
             # Keep every cell (--pii-raw) but still redact the PII ones.
             rows = mask_pii_rows(rows, col_kinds)
             print("[+] evidence: PII values masked in place (every cell kept)")
+
+    elif evidence:
+        # Redact-everything mode: keep ALL columns and ALL rows, mask any PII in place.
+        findings = detect_pii_columns(columns, rows, threshold=args.pii_threshold,
+                                      min_matches=args.pii_min_matches, kinds=pii_kinds)
+        col_kinds_full: list[set[str]] = [set() for _ in columns]
+        for finding in findings:
+            col_kinds_full[finding["index"]].add(finding["kind"])
+        rows = mask_pii_rows(rows, col_kinds_full)
+        masked_cols = sum(1 for kinds in col_kinds_full if kinds)
+        print(f"[+] evidence: masked PII in {masked_cols}/{len(columns)} column(s); "
+              f"all {len(columns)} column(s) and {len(rows)} row(s) kept")
+
+    if getattr(args, "drop_coded_rows", False):
+        before = len(rows)
+        rows = [row for row in rows if row_has_real_value(row)]
+        print(f"[+] --drop-coded-rows: dropped {before - len(rows)} row(s) of only "
+              f"unresolved integer codes; {len(rows)} row(s) with real data")
 
     no_nulls = getattr(args, "no_nulls", False)
     if no_nulls:
@@ -2703,12 +2747,16 @@ def build_parser() -> argparse.ArgumentParser:
                      help="keep every cell of the flagged columns instead of blanking the "
                           "non-PII values (codes/placeholders) and dropping empty rows")
     sub.add_argument("--evidence", action="store_true",
-                     help="redact the PII for reports: show only a fragment (SSN -> XXX-XX-1234, "
-                          "email -> jo***@domain, phone -> XXX-XXX-6604). Implies --pii")
+                     help="redact PII in place for reports, keeping every row/column (SSN -> "
+                          "XXX-XX-1234, email -> jo***@domain, phone -> XXX-XXX-6604). Combine "
+                          "with --pii to also restrict to PII columns")
     sub.add_argument("--pii-no-name", action="store_true",
                      help="do not attach the entity's name column to each PII row")
     sub.add_argument("--no-nulls", action="store_true",
                      help="drop all-null columns and omit null/empty fields from the output rows")
+    sub.add_argument("--drop-coded-rows", action="store_true",
+                     help="drop rows whose every value is a bare integer (unresolved Power BI "
+                          "dictionary code) - i.e. keep only rows with at least one real value")
     sub.set_defaults(fn=cmd_query)
 
     sub = subparsers.add_parser("dump", parents=[shared], help="run every visual's query to CSV")

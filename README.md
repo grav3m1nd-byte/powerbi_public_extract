@@ -129,9 +129,24 @@ reads or writes a context keyed by the decoded value.
 | `--pii-threshold FRAC` | Optional: require this share of a column's non-empty values to match before keeping it (default `0.0` = keep any column that has PII). |
 | `--pii-min-matches N`  | Min absolute matching values to keep a column (default `1`). |
 | `--pii-raw`      | Keep every cell of the flagged columns instead of blanking the non-PII values and dropping empty rows. |
-| `--evidence`     | Redact the PII for reports — show only a non-identifying fragment of each value (implies `--pii`). |
+| `--evidence`     | Redact PII in place for reports — show only a non-identifying fragment of each value. Keeps **every** row and column; combine with `--pii` to also restrict to the PII columns. |
 | `--pii-no-name`  | Don't attach the entity's name column to each PII row. |
-| `--no-nulls`     | Drop all-null columns and omit null/empty fields from the output rows (and the CSV's dead columns). |
+| `--no-nulls`     | Drop all-null columns and omit null/empty fields from the output rows (and the CSV's dead columns). Keeps every row. |
+| `--drop-coded-rows` | Drop rows whose every value is a bare integer (unresolved Power BI dictionary code) — keep only rows with at least one real value. |
+
+#### How `--pii`, `--evidence` and `--no-nulls` combine
+
+- `--pii` — **extraction**: restrict the output to the PII columns, show only valid-PII cells, drop rows with no PII, attach the owner's name.
+- `--evidence` — **redaction**: keep every row and column, mask any PII value in place. Narrows to PII columns only when combined with `--pii`.
+- `--no-nulls` — **cleanup**: keep every row, drop all-null columns, omit null fields. Composes with either of the above.
+
+So `query … --evidence --no-nulls` pulls the whole table, masks any PII, and strips nulls — without dropping non-PII rows.
+
+**`--drop-coded-rows`** removes rows that are *entirely* unresolved dictionary codes (every
+field a bare integer), e.g. the first rows of a report whose string columns haven't been
+decoded. **Caveat:** those integers are real values behind a dictionary index — dropping
+the row discards real data, not empties. Prefer `--save-response` + a decoder fix to
+*resolve* them; use `--drop-coded-rows` only when you just want the already-decoded rows.
 
 #### Name attribution
 
@@ -182,11 +197,13 @@ Detection is **value-based** and works at two levels:
   any column are dropped. So the output contains only real emails/phones/etc., not the
   codes around them. Pass `--pii-raw` to keep every cell instead.
 
-> **Note on integer "codes".** Power BI dictionary-encodes string columns; a column that
-> shows sequential/repeating small integers (`0,1,2,…`) is carrying **unresolved dictionary
-> indices**, i.e. real values the decoder hasn't mapped yet — not empties. The flat-stream
-> decoder resolves `ValueDicts`; if a column still shows codes, capture the raw `querydata`
-> response so the encoding can be handled, rather than assuming those rows hold no PII.
+> **Note on integer "codes".** Power BI dictionary-encodes string columns: the row stream
+> carries integer indices into per-column `ValueDicts`, and the dictionary name (`DN`) for
+> each column is declared in the DSR's inline `S` descriptor (keyed by the column's
+> `G`-name), not in `descriptor.Select`. The decoder reads `DN` from there and resolves both
+> the row-object (`C` + `R`/`Ø` bitmasks) and flat-stream dialects, so a column that would
+> otherwise show `0,1,2,…` comes back as its real values. If you ever still see raw codes,
+> capture the body with `--save-response` and open an issue with the `dsr` block.
 
 Matchers use structural validation, not just shape, to keep false positives down:
 
