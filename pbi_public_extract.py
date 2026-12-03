@@ -1644,6 +1644,21 @@ def drop_null_columns(columns: list[str], rows: list[list]) -> tuple[list[str], 
     return project_columns(columns, rows, keep)
 
 
+def row_has_real_value(row: list) -> bool:
+    """True if the row holds at least one real value - a non-null that is not a bare
+    integer. A row of only integers is unresolved Power BI dictionary codes (no real
+    data); used by --drop-coded-rows to filter those out."""
+    for value in row:
+        if value in (None, ""):
+            continue
+        if isinstance(value, bool):          # bool is a real value, not a code
+            return True
+        if isinstance(value, int):           # bare integer = unresolved dictionary index
+            continue
+        return True                          # string / float / other = real data
+    return False
+
+
 def find_name_columns(columns: list[str]) -> list[int]:
     """Indices of person-name columns, to attach the PII owner's name to each row.
 
@@ -2275,6 +2290,12 @@ def cmd_query(args: argparse.Namespace) -> None:
         print(f"[+] evidence: masked PII in {masked_cols}/{len(columns)} column(s); "
               f"all {len(columns)} column(s) and {len(rows)} row(s) kept")
 
+    if getattr(args, "drop_coded_rows", False):
+        before = len(rows)
+        rows = [row for row in rows if row_has_real_value(row)]
+        print(f"[+] --drop-coded-rows: dropped {before - len(rows)} row(s) of only "
+              f"unresolved integer codes; {len(rows)} row(s) with real data")
+
     no_nulls = getattr(args, "no_nulls", False)
     if no_nulls:
         before = len(columns)
@@ -2725,6 +2746,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="do not attach the entity's name column to each PII row")
     sub.add_argument("--no-nulls", action="store_true",
                      help="drop all-null columns and omit null/empty fields from the output rows")
+    sub.add_argument("--drop-coded-rows", action="store_true",
+                     help="drop rows whose every value is a bare integer (unresolved Power BI "
+                          "dictionary code) - i.e. keep only rows with at least one real value")
     sub.set_defaults(fn=cmd_query)
 
     sub = subparsers.add_parser("dump", parents=[shared], help="run every visual's query to CSV")

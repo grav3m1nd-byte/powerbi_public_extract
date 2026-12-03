@@ -132,6 +132,7 @@ reads or writes a context keyed by the decoded value.
 | `--evidence`     | Redact PII in place for reports — show only a non-identifying fragment of each value. Keeps **every** row and column; combine with `--pii` to also restrict to the PII columns. |
 | `--pii-no-name`  | Don't attach the entity's name column to each PII row. |
 | `--no-nulls`     | Drop all-null columns and omit null/empty fields from the output rows (and the CSV's dead columns). Keeps every row. |
+| `--drop-coded-rows` | Drop rows whose every value is a bare integer (unresolved Power BI dictionary code) — keep only rows with at least one real value. |
 
 #### How `--pii`, `--evidence` and `--no-nulls` combine
 
@@ -140,6 +141,12 @@ reads or writes a context keyed by the decoded value.
 - `--no-nulls` — **cleanup**: keep every row, drop all-null columns, omit null fields. Composes with either of the above.
 
 So `query … --evidence --no-nulls` pulls the whole table, masks any PII, and strips nulls — without dropping non-PII rows.
+
+**`--drop-coded-rows`** removes rows that are *entirely* unresolved dictionary codes (every
+field a bare integer), e.g. the first rows of a report whose string columns haven't been
+decoded. **Caveat:** those integers are real values behind a dictionary index — dropping
+the row discards real data, not empties. Prefer `--save-response` + a decoder fix to
+*resolve* them; use `--drop-coded-rows` only when you just want the already-decoded rows.
 
 #### Name attribution
 
