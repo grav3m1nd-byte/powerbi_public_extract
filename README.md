@@ -197,11 +197,13 @@ Detection is **value-based** and works at two levels:
   any column are dropped. So the output contains only real emails/phones/etc., not the
   codes around them. Pass `--pii-raw` to keep every cell instead.
 
-> **Note on integer "codes".** Power BI dictionary-encodes string columns; a column that
-> shows sequential/repeating small integers (`0,1,2,…`) is carrying **unresolved dictionary
-> indices**, i.e. real values the decoder hasn't mapped yet — not empties. The flat-stream
-> decoder resolves `ValueDicts`; if a column still shows codes, capture the raw `querydata`
-> response so the encoding can be handled, rather than assuming those rows hold no PII.
+> **Note on integer "codes".** Power BI dictionary-encodes string columns: the row stream
+> carries integer indices into per-column `ValueDicts`, and the dictionary name (`DN`) for
+> each column is declared in the DSR's inline `S` descriptor (keyed by the column's
+> `G`-name), not in `descriptor.Select`. The decoder reads `DN` from there and resolves both
+> the row-object (`C` + `R`/`Ø` bitmasks) and flat-stream dialects, so a column that would
+> otherwise show `0,1,2,…` comes back as its real values. If you ever still see raw codes,
+> capture the body with `--save-response` and open an issue with the `dsr` block.
 
 Matchers use structural validation, not just shape, to keep false positives down:
 

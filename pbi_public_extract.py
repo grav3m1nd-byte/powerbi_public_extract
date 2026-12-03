@@ -1361,11 +1361,19 @@ def rows_from_response(response: dict) -> tuple[list[str], list[list]]:
         if not cell_stream:
             continue
 
-        # derive keys from the inline "S" schema when the descriptor carried none
-        if not column_keys and isinstance(cell_stream[0], dict) \
-                and isinstance(cell_stream[0].get("S"), list):
-            column_keys = [s.get("N") for s in cell_stream[0]["S"] if isinstance(s, dict)]
-            column_names = column_names or column_keys
+        # The inline "S" schema (first row object) carries the per-column value-dict name
+        # (DN) keyed by the column's G-name; descriptor.Select omits it, so without this the
+        # dictionary-encoded columns come back as their raw integer codes.
+        schema_item = next((item for item in cell_stream
+                            if isinstance(item, dict) and isinstance(item.get("S"), list)), None)
+        if schema_item:
+            if not column_keys:
+                column_keys = [s.get("N") for s in schema_item["S"] if isinstance(s, dict)]
+                column_names = column_names or column_keys
+            dn_by_key = {s.get("N"): (s.get("DN") or s.get("dn"))
+                         for s in schema_item["S"] if isinstance(s, dict)}
+            dict_names = [dn_by_key.get(key) or (dict_names[i] if i < len(dict_names) else None)
+                          for i, key in enumerate(column_keys)]
 
         is_row_object = any(
             isinstance(item, dict)
