@@ -47,6 +47,7 @@ Commands
     structure --url U                 report -> pages -> visuals tree (--raw: payload layout)
     query     --url U --entity T ...  build + run a query (see --help)
     dump      --url U                 run every visual's query, one CSV each
+    discover  [urls] --tenant ID ...  group/validate candidate resource keys by tenant
     replay    --har F                 fallback: replay captured querydata requests
     har-schema --har F                fallback: schema from a captured HAR
 
@@ -102,6 +103,12 @@ VIEWER_URL_BASE = "https://app.powerbi.com/view?r="
 # Public Power BI data-plane hosts, across the commercial, US-gov and China clouds.
 DATAPLANE_HOST_RE = re.compile(
     r"https://([a-z0-9-]+\.analysis\.(?:windows\.net|usgovcloudapi\.net|chinacloudapi\.cn))")
+
+# Publish-to-web viewer links, across the commercial (app.powerbi.com), US-gov
+# (app.powerbigov.us) and China (app.powerbi.cn) clouds. Used by `discover` to scrape
+# candidate URLs out of a fetched page.
+VIEW_LINK_RE = re.compile(
+    r"https://app\.powerbi(?:gov)?\.(?:com|us|cn)/view\?r=[^\s\"'<>()]+", re.I)
 
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "pbi_public")
 CACHE_VERSION = 3  # bump whenever the cached context shape changes
@@ -1696,6 +1703,117 @@ def cmd_dump(args: argparse.Namespace) -> None:
     print(f"\n[+] {total_rows} row(s) across {len(seen_queries)} queries -> {out_dir}/")
 
 
+# ============================================================ discover
+def _gather_candidates(args: argparse.Namespace) -> list[tuple[str, str]]:
+    """(token_or_url, source) candidates from positionals, --from-file, --from-url, --stdin."""
+    candidates: list[tuple[str, str]] = []
+    for url in (args.urls or []):
+        candidates.append((url, "arg"))
+    if args.from_file:
+        with open(args.from_file, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    candidates.append((line, args.from_file))
+    if args.from_url:
+        log_progress(f"[*] GET {args.from_url}")
+        status, _, html = http_request("GET", args.from_url, headers={"Accept": "text/html,*/*"})
+        if status != 200:
+            log_warning(f"[!] {args.from_url} returned HTTP {status}")
+        links = [link.rstrip(".,);") for link in VIEW_LINK_RE.findall(html)]
+        candidates.extend((link, args.from_url) for link in links)
+        log_progress(f"[*] {len(links)} publish-to-web link(s) scraped")
+    if args.stdin:
+        for line in sys.stdin:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                candidates.append((line, "stdin"))
+    return candidates
+
+
+def cmd_discover(args: argparse.Namespace) -> None:
+    """discover: group/validate publish-to-web resource keys by tenant.
+
+    There is no API that lists a tenant's resource keys, and the keys are unguessable, so
+    this does NOT enumerate them. It takes candidate view URLs (OSINT: search dorks like
+    `site:app.powerbi.com/view <org>`, crawled pages, shared links), decodes each to its
+    resource key + tenant id, filters to --tenant when given, and optionally validates
+    each live report against the data plane."""
+    candidates = _gather_candidates(args)
+    if not candidates:
+        raise SystemExit(
+            "[x] no candidates - pass view URLs, --from-file F, --from-url U, or --stdin")
+
+    # Decode each candidate, dedup by resource key, group by tenant id.
+    by_tenant: dict[str, list[dict]] = {}
+    seen_keys: set[str] = set()
+    undecodable = 0
+    for token, source in candidates:
+        try:
+            decoded = decode_resource_param(token)
+        except SystemExit:
+            undecodable += 1  # secure (AAD) embed or junk - no offline key
+            log_debug(f"undecodable (secure embed or junk): {token[:60]}")
+            continue
+        key = decoded.get("k")
+        if not key or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        tenant = decoded.get("t") or "(no tenant id)"
+        view_url = token if token.strip().startswith("http") else None
+        by_tenant.setdefault(tenant, []).append(
+            {"key": key, "tenant": tenant, "source": source, "url": view_url})
+
+    target_tenant = (args.tenant or "").lower()
+    if target_tenant:
+        by_tenant = {t: e for t, e in by_tenant.items() if t.lower() == target_tenant}
+        if not by_tenant:
+            print(f"[!] no resource keys with tenant {args.tenant} among "
+                  f"{len(seen_keys)} decoded key(s)")
+            return
+
+    # Optional: confirm each key is live and summarise what it exposes.
+    if args.validate:
+        for entries in by_tenant.values():
+            for entry in entries:
+                if not entry["url"] and not args.cluster:
+                    entry["status"] = "skipped (bare key; needs the view URL or --cluster)"
+                    continue
+                try:
+                    context = build_report_context(
+                        entry["url"] or entry["key"], cluster_override=args.cluster,
+                        use_cache=not args.no_cache,
+                        resource_key=None if entry["url"] else entry["key"])
+                    entry["status"] = (f"live: report {context.report_id}, "
+                                       f"{len(context.tables)} table(s), "
+                                       f"{len(context.visuals)} visual(s)")
+                except SystemExit as err:
+                    entry["status"] = "dead: " + str(err).replace("\n", " ")[:120]
+
+    if args.json:
+        print(json.dumps(by_tenant, indent=2, ensure_ascii=False))
+        return
+
+    for tenant in sorted(by_tenant):
+        entries = by_tenant[tenant]
+        print(f"\ntenant {tenant}  ({len(entries)} key(s))")
+        for entry in entries:
+            line = f"  {entry['key']}"
+            if args.validate:
+                line += f"   {entry.get('status', '')}"
+            print(line)
+            if DEBUG:
+                print(f"        source: {entry['source']}" + (f"  {entry['url']}" if entry['url'] else ""))
+    skipped = f"; {undecodable} undecodable (secure embeds/junk)" if undecodable else ""
+    print(f"\n[+] {len(seen_keys)} key(s) across {len(by_tenant)} tenant(s){skipped}")
+
+    if args.out:
+        rows = [[e["tenant"], e["key"], e.get("status", ""), e.get("url") or "", e["source"]]
+                for entries in by_tenant.values() for e in entries]
+        write_csv(args.out, ["tenant", "resource_key", "status", "url", "source"], rows)
+        print(f"[+] wrote {args.out}")
+
+
 # ============================================================ commands (HAR fallback)
 # When the viewer page or payload has changed shape, a HAR captured from a real browser
 # session still contains the exact requests/responses; these commands reuse them.
@@ -1861,6 +1979,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--out", help="output directory (default: pbi_dump)")
     sub.add_argument("--delay", type=float, default=0.5, help="seconds to sleep between queries")
     sub.set_defaults(fn=cmd_dump)
+
+    sub = subparsers.add_parser("discover", parents=[shared],
+                                help="group/validate candidate resource keys by tenant")
+    sub.add_argument("urls", nargs="*", help="view URLs or bare r= keys")
+    sub.add_argument("--from-file", metavar="F", help="read URLs/keys, one per line (# comments ok)")
+    sub.add_argument("--from-url", metavar="U", help="fetch U and scrape app.powerbi(gov) /view?r= links")
+    sub.add_argument("--stdin", action="store_true", help="also read URLs/keys from stdin")
+    sub.add_argument("--tenant", metavar="ID", help="keep only keys whose decoded tenant id matches")
+    sub.add_argument("--validate", action="store_true", help="bootstrap each key to confirm it is live")
+    sub.add_argument("--cluster", help="cluster host for validating bare keys")
+    sub.add_argument("--no-cache", action="store_true", help="ignore cached bootstrap during --validate")
+    sub.add_argument("--json", action="store_true", help="emit grouped results as JSON")
+    sub.add_argument("--out", metavar="FILE", help="write results to CSV")
+    sub.set_defaults(fn=cmd_discover)
 
     sub = subparsers.add_parser("replay", parents=[shared], help="replay querydata requests from a HAR")
     sub.add_argument("--har", required=True)

@@ -77,6 +77,7 @@ python3 pbi_public_extract.py query "https://app.powerbi.com/view?r=eyJrIjoi..."
 | `structure`  | Report → pages → visuals tree. `--raw` dumps the raw payload layout; `--json` emits the tree. |
 | `query`      | Build and run one query; print a preview and/or write CSV. |
 | `dump`       | Run every visual's query (or one whole `--entity`) to one CSV each. |
+| `discover`   | Group candidate resource keys by tenant and optionally validate them (see [below](#discovering-keys-by-tenant)). |
 | `replay`     | Fallback: resend `querydata` requests captured in a HAR. |
 | `har-schema` | Fallback: extract the schema from a `modelsAndExploration` captured in a HAR. |
 
@@ -160,6 +161,45 @@ python3 pbi_public_extract.py query "<url>" \
     --cluster https://wabi-us-gov-iowa-api.analysis.usgovcloudapi.net \
     --entity "Staff Listing" --columns '*' --count 0
 ```
+
+## Discovering keys by tenant
+
+> [!NOTE]
+> **You cannot enumerate a tenant's resource keys from the tenant id.** The data plane is
+> keyed by the resource key itself; there is no "list reports for tenant X" endpoint, and
+> the keys are random, unguessable GUIDs. `discover` does **not** brute-force or enumerate.
+
+What it does instead: publish-to-web URLs are public and get indexed, shared and embedded,
+and the **tenant id is encoded inside each `r=` token** (`t`). So you collect candidate
+`view?r=` URLs by OSINT, then `discover` decodes each one, groups them by tenant (or filters
+to `--tenant`), and optionally confirms which are live.
+
+Collect candidates with search dorks and crawling, e.g.:
+
+```
+site:app.powerbi.com/view "Acme Corp"
+site:app.powerbigov.us/view <agency name>
+```
+
+Then feed them in — from arguments, a file, a scraped page, or stdin:
+
+```bash
+# Decode a handful of URLs and group them by tenant
+python3 pbi_public_extract.py discover "https://app.powerbi.com/view?r=..." "https://app.powerbi.com/view?r=..."
+
+# Read a list (one URL/key per line), keep only one tenant, and validate each
+python3 pbi_public_extract.py discover --from-file urls.txt --tenant 615524c5-22e9-4bcd-a893-1180a53fc7b2 --validate
+
+# Scrape an org page for embedded report links, then validate and save to CSV
+python3 pbi_public_extract.py discover --from-url https://acme.example/dashboards --validate --out keys.csv
+
+# Pipe from another tool
+cat harvested.txt | python3 pbi_public_extract.py discover --stdin --tenant <id>
+```
+
+`discover` options: `--from-file F`, `--from-url U`, `--stdin`, `--tenant ID`, `--validate`
+(bootstrap each key; bare keys need `--cluster`), `--no-cache`, `--json`, `--out FILE`.
+Undecodable candidates (secure/AAD embeds, junk) are counted and skipped.
 
 ## Output
 
