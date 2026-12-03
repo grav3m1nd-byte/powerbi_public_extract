@@ -77,6 +77,8 @@ python3 pbi_public_extract.py query "https://app.powerbi.com/view?r=eyJrIjoi..."
 | `structure`  | Report → pages → visuals tree. `--raw` dumps the raw payload layout; `--json` emits the tree. |
 | `query`      | Build and run one query; print a preview and/or write CSV. |
 | `dump`       | Run every visual's query (or one whole `--entity`) to one CSV each. |
+| `discover`   | Group candidate resource keys by tenant and optionally validate them (see [below](#discovering-keys-by-tenant)). |
+| `tenant`     | List a tenant's publish-to-web reports (and their resource keys) via the authenticated Power BI Admin API (see [below](#enumerating-a-tenant-authenticated)). |
 | `replay`     | Fallback: resend `querydata` requests captured in a HAR. |
 | `har-schema` | Fallback: extract the schema from a `modelsAndExploration` captured in a HAR. |
 
@@ -160,6 +162,73 @@ python3 pbi_public_extract.py query "<url>" \
     --cluster https://wabi-us-gov-iowa-api.analysis.usgovcloudapi.net \
     --entity "Staff Listing" --columns '*' --count 0
 ```
+
+## Discovering keys by tenant
+
+> [!NOTE]
+> **You cannot enumerate a tenant's resource keys from the tenant id.** The data plane is
+> keyed by the resource key itself; there is no "list reports for tenant X" endpoint, and
+> the keys are random, unguessable GUIDs. `discover` does **not** brute-force or enumerate.
+
+What it does instead: publish-to-web URLs are public and get indexed, shared and embedded,
+and the **tenant id is encoded inside each `r=` token** (`t`). So you collect candidate
+`view?r=` URLs by OSINT, then `discover` decodes each one, groups them by tenant (or filters
+to `--tenant`), and optionally confirms which are live.
+
+Collect candidates with search dorks and crawling, e.g.:
+
+```
+site:app.powerbi.com/view "Acme Corp"
+site:app.powerbigov.us/view <agency name>
+```
+
+Then feed them in — from arguments, a file, a scraped page, or stdin:
+
+```bash
+# Decode a handful of URLs and group them by tenant
+python3 pbi_public_extract.py discover "https://app.powerbi.com/view?r=..." "https://app.powerbi.com/view?r=..."
+
+# Read a list (one URL/key per line), keep only one tenant, and validate each
+python3 pbi_public_extract.py discover --from-file urls.txt --tenant 615524c5-22e9-4bcd-a893-1180a53fc7b2 --validate
+
+# Scrape an org page for embedded report links, then validate and save to CSV
+python3 pbi_public_extract.py discover --from-url https://acme.example/dashboards --validate --out keys.csv
+
+# Pipe from another tool
+cat harvested.txt | python3 pbi_public_extract.py discover --stdin --tenant <id>
+```
+
+`discover` options: `--from-file F`, `--from-url U`, `--stdin`, `--tenant ID`, `--validate`
+(bootstrap each key; bare keys need `--cluster`), `--no-cache`, `--json`, `--out FILE`.
+Undecodable candidates (secure/AAD embeds, junk) are counted and skipped.
+
+## Enumerating a tenant (authenticated)
+
+`discover` only ever sees the keys you feed it. To list **every** publish-to-web report in
+a tenant — the complete set, not just what OSINT surfaced — there is exactly one supported
+path: the authenticated **Power BI Admin REST API**
+(`admin/widelySharedArtifacts/publishedToWeb`). It requires a bearer token for a
+Fabric/Power BI administrator (or an app with `Tenant.Read.All`); there is no anonymous
+equivalent. `tenant` calls it, pages the full result, and decodes the resource key from
+each report's view URL where the admin response includes one.
+
+```bash
+# List the whole tenant (the token's own tenant)
+python3 pbi_public_extract.py tenant --token "$PBI_ADMIN_TOKEN"
+
+# US-gov cloud, filter to one tenant id, save to CSV
+python3 pbi_public_extract.py tenant --token "$TOK" --cloud gov \
+    --tenant 615524c5-22e9-4bcd-a893-1180a53fc7b2 --out tenant.csv
+
+# Inspect the raw admin payload
+python3 pbi_public_extract.py tenant --token "$TOK" --raw
+```
+
+`tenant` options: `--token BEARER` (required), `--cloud {commercial,gov,china}`,
+`--api-base URL` (override), `--tenant ID` (filter), `--raw`, `--out FILE`. A report whose
+admin record carries no view URL is listed with its key marked *not in admin list* —
+retrieve that report's embed code to obtain the key. Obtain the admin token through your
+own authorized Azure AD / Power BI sign-in; this tool does not perform the OAuth flow.
 
 ## Output
 
