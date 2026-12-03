@@ -131,13 +131,14 @@ reads or writes a context keyed by the decoded value.
 #### `--pii` detection
 
 Classification is **value-based**: each sampled cell is tested by a per-kind matcher, and
-a column is flagged for a kind when the share of its non-empty values matching is
-`>= --pii-threshold` with at least `--pii-min-matches` hits. Column **names** are a
-secondary signal: a name hit plus a single confirming value also flags the column, and —
-only when no rows were sampled — a name hit stands alone as an unconfirmed flag. A boolean
-like `EmailOptIn` is therefore **not** flagged on its name alone. Each finding prints its
-kind, match rate, and basis (`values` / `name+values` / `name`); output is then projected
-to the PII columns only.
+a column is flagged for a kind only when the share of its non-empty values matching is
+`>= --pii-threshold` with at least `--pii-min-matches` hits. The column **name never keeps
+a column on its own** — it only scopes the name-gated kinds (`dob`, `passport`,
+`drivers_license`, `name`, whose values are too generic to stand alone) and is reported as
+a signal otherwise. A column whose cells are integers, nulls or other non-PII placeholders
+is therefore **not** flagged even when it is named `phone` or `email`, because nothing in
+it matches the pattern. Each finding prints its kind, match rate, and basis
+(`values` / `name+values`); output is then projected to the PII columns only.
 
 Matchers use structural validation, not just shape, to keep false positives down:
 

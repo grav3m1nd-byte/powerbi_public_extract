@@ -1361,8 +1361,15 @@ def rows_from_response(response: dict) -> tuple[list[str], list[list]]:
         if len(flat) % column_count:
             log_warning(f"[!] {len(flat)} cells is not a multiple of {column_count} columns - "
                         "row boundaries may be wrong for this visual")
-        rows = [flat[i:i + column_count] for i in range(0, len(flat), column_count)]
-        return columns, [r for r in rows if len(r) == column_count]
+        rows = [flat[i:i + column_count] for i in range(0, len(flat), column_count)
+                if len(flat[i:i + column_count]) == column_count]
+        # Dictionary-encoded columns arrive in the flat stream as int codes too; resolve
+        # them the same way the row-object path does, or strings come back as indices.
+        if any(dict_names):
+            rows = [[_resolve_dict_value(row[i], dict_names[i] if i < len(dict_names) else None,
+                                         value_dicts)
+                     for i in range(column_count)] for row in rows]
+        return columns, rows
     return [], []
 
 
@@ -1549,45 +1556,38 @@ PII_KINDS = tuple(PII_DETECTORS)
 def detect_pii_columns(columns: list[str], rows: list[list], threshold: float = 0.5,
                        min_matches: int = 1,
                        kinds: list[str] | None = None) -> list[dict]:
-    """Classify which columns carry PII, scanning the fetched values.
+    """Classify which columns carry PII, by the actual VALUES fetched.
 
-    For a value-based kind (email, phone, ssn, credit_card, iban, ip, mac, nino, address,
-    geo), a column is flagged when the share of its non-empty values matching is
-    >= `threshold` with >= `min_matches` absolute hits; a column-name hint also flags it
-    on a single confirming value. Name-gated kinds (dob, passport, drivers_license, name)
-    fire only when the column name matches, corroborated by one value (or, when no rows
-    were sampled, name-only). Returns one dict per (column, kind):
+    A column is flagged for a kind only when the share of its non-empty values matching
+    that kind is >= `threshold` with >= `min_matches` absolute hits. The column NAME never
+    keeps a column on its own: it is a scope for name-gated kinds (dob, passport,
+    drivers_license, name), whose values are too generic to stand alone, and otherwise
+    just a reported signal. A column whose cells are integers, nulls or other non-PII
+    placeholders therefore does not match - even when it is named "phone" or "email" -
+    because nothing in it matches the pattern. Returns one dict per (column, kind):
     {index, name, kind, rate, matches, total, basis}, column order preserved. `basis` is
-    'values', 'name+values', or 'name'. `kinds` limits the scan (default: every kind)."""
+    'values' or 'name+values'. `kinds` limits the scan (default: every kind)."""
     selected = list(kinds) if kinds else list(PII_KINDS)
     findings: list[dict] = []
     for index, name in enumerate(columns):
         values = [str(row[index]) for row in rows
                   if index < len(row) and row[index] not in (None, "")]
         total = len(values)
+        if total == 0:
+            continue  # no values to confirm against; a name alone never flags a column
         name_text = str(name)
         for kind in selected:
             detector = PII_DETECTORS[kind]
             name_hit = bool(detector["name"] and detector["name"].search(name_text))
             if detector["name_required"] and not name_hit:
-                continue  # generic-valued kinds never fire on values alone
+                continue  # generic-valued kinds are scoped by the column name
             value_fn = detector["value"]
             matches = sum(1 for value in values if value_fn(value)) if value_fn else 0
-            rate = (matches / total) if total else 0.0
-            if total == 0:
-                if name_hit:
-                    findings.append({"index": index, "name": name_text, "kind": kind,
-                                     "rate": 0.0, "matches": 0, "total": 0, "basis": "name"})
-                continue
-            strong = (not detector["name_required"]
-                      and rate >= threshold and matches >= min_matches)
-            name_confirmed = name_hit and matches >= 1
-            if strong or name_confirmed:
-                basis = "name+values" if (name_hit and matches) else (
-                    "name" if name_hit else "values")
+            rate = matches / total
+            if matches >= min_matches and rate >= threshold:
                 findings.append({"index": index, "name": name_text, "kind": kind,
                                  "rate": rate, "matches": matches, "total": total,
-                                 "basis": basis})
+                                 "basis": "name+values" if name_hit else "values"})
     return findings
 
 
@@ -1964,10 +1964,7 @@ def cmd_query(args: argparse.Namespace) -> None:
         print(f"[+] PII scan ({', '.join(kinds)}) over {len(columns)} column(s), "
               f"{len(rows)} row(s) sampled:")
         for finding in findings:
-            if finding["total"]:
-                detail = f"{finding['rate']:.0%} of {finding['total']} ({finding['basis']})"
-            else:
-                detail = f"name match only, no rows sampled ({finding['basis']})"
+            detail = f"{finding['rate']:.0%} of {finding['total']} ({finding['basis']})"
             print(f"    {finding['kind']:<16} {finding['name']}  [{detail}]")
         keep: list[int] = []
         for finding in findings:  # one column can carry two kinds; keep it once
