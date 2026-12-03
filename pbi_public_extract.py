@@ -53,6 +53,8 @@ Commands
 Global options (every command)
     -v / --verbose    progress messages to stderr
     -d / --debug      wire-level diagnostics to stderr + tracebacks (implies -v)
+    --proxy URL       route all HTTP(S) through this proxy (e.g. http://127.0.0.1:8080)
+    --insecure        skip TLS verification (for an intercepting proxy's self-signed cert)
 
 Request inspection (every URL command, and replay)
     --show-request    echo the exact method/URL/headers/body of each request
@@ -82,6 +84,7 @@ import gzip
 import json
 import os
 import re
+import ssl
 import sys
 import time
 import zlib
@@ -120,6 +123,9 @@ MAX_PAGES = 100000
 # CSV paths, JSON) and can be piped without the logging getting in the way.
 VERBOSE = False
 DEBUG = False
+PROXY: Optional[str] = None   # set from --proxy; routes every request through it
+INSECURE = False              # set from --insecure; skips TLS verification
+_opener = None                # lazily built urllib opener bound to PROXY/INSECURE
 
 
 def log_progress(message: str) -> None:
@@ -227,6 +233,24 @@ def parse_json_lenient(text: str) -> Any:
     return None
 
 
+def _urlopen(request: urllib.request.Request, timeout: int):
+    """urlopen, honouring --proxy and --insecure. Builds one opener lazily and reuses it,
+    since PROXY/INSECURE do not change within a run."""
+    global _opener
+    if not PROXY and not INSECURE:
+        return urllib.request.urlopen(request, timeout=timeout)
+    if _opener is None:
+        handlers: list = []
+        if PROXY:
+            log_debug(f"routing HTTP(S) through proxy {PROXY}")
+            handlers.append(urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
+        if INSECURE:
+            log_debug("TLS verification disabled (--insecure)")
+            handlers.append(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+        _opener = urllib.request.build_opener(*handlers)
+    return _opener.open(request, timeout=timeout)
+
+
 def http_request(method: str, url: str, headers: dict | None = None, body: Any = None,
                  timeout: int = 90, retries: int = 3,
                  raw_body: bool = False) -> tuple[int, dict, str]:
@@ -250,7 +274,7 @@ def http_request(method: str, url: str, headers: dict | None = None, body: Any =
         started = time.monotonic()
         request = urllib.request.Request(url, data=payload_bytes, headers=request_headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with _urlopen(request, timeout) as response:
                 response_headers = dict(response.headers)
                 text = _decompress(response.read(), response_headers).decode("utf-8", "replace")
                 log_debug(f"  -> {response.status} {len(text)}B "
@@ -1769,6 +1793,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="progress messages to stderr")
     shared.add_argument("-d", "--debug", action="store_true",
                         help="wire-level diagnostics + tracebacks on error (implies -v)")
+    shared.add_argument("--proxy", metavar="URL",
+                        help="route all HTTP(S) through this proxy, e.g. http://127.0.0.1:8080")
+    shared.add_argument("--insecure", action="store_true",
+                        help="skip TLS verification (for an intercepting proxy's self-signed cert)")
 
     def add_url_arguments(sub: argparse.ArgumentParser, cache: bool = True) -> None:
         """Options common to every command that bootstraps from a URL."""
@@ -1855,10 +1883,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_parser().parse_args()
 
-    # Latch the verbosity switches before any command runs.
-    global VERBOSE, DEBUG
+    # Latch the global switches before any command runs.
+    global VERBOSE, DEBUG, PROXY, INSECURE
     VERBOSE = bool(getattr(args, "verbose", False))
     DEBUG = bool(getattr(args, "debug", False))
+    PROXY = getattr(args, "proxy", None)
+    INSECURE = bool(getattr(args, "insecure", False))
 
     try:
         args.fn(args)

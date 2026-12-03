@@ -86,6 +86,8 @@ python3 pbi_public_extract.py query "https://app.powerbi.com/view?r=eyJrIjoi..."
 |------|--------|
 | `-v`, `--verbose` | Progress messages to stderr. |
 | `-d`, `--debug`   | Wire-level diagnostics (method/URL/status/size/timing, cluster resolution, DSR dialect, pagination) to stderr, plus full tracebacks on error. Implies `-v`. |
+| `--proxy URL`     | Route all HTTP(S) through this proxy, e.g. `http://127.0.0.1:8080`. Applies to every request (viewer page, `modelsAndExploration`, `conceptualschema`, `querydata`). |
+| `--insecure`      | Skip TLS verification — needed when an intercepting proxy (Burp/ZAP/mitmproxy) presents its own CA. Use only against an interception endpoint you control. |
 
 All human-readable logging goes to **stderr**, so **stdout stays clean** for data — row
 previews, CSV paths and `structure --json` can be piped without noise.
@@ -147,6 +149,10 @@ python3 pbi_public_extract.py query "<url>" --visual 3 --out visual3.csv
 
 # Dump every visual to its own CSV
 python3 pbi_public_extract.py dump "<url>" --out dump/
+
+# Route every request through an intercepting proxy (e.g. Burp) and trust its CA
+python3 pbi_public_extract.py query "<url>" --entity Customers --columns '*' \
+    --proxy http://127.0.0.1:8080 --insecure -d
 
 # Use a key + modelId lifted from a HAR, with the cluster given explicitly
 python3 pbi_public_extract.py query "<url>" \
