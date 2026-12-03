@@ -194,6 +194,11 @@ PII_DL_NAME_RE = re.compile(r"driver|licen[cs]e|\bdln\b|\bdl\s*(?:no|num|number)
 PII_NAME_NAME_RE = re.compile(
     r"\b(?:full\s*name|first\s*name|last\s*name|sur\s*name|given\s*name|"
     r"middle\s*name|legal\s*name|name)\b", re.I)
+# Header of a person-identifier column, used to attach the owner's name to each PII row.
+# Requires the word "name" (optionally qualified) so an "Employee ID" is not mistaken for it.
+PII_NAME_COLUMN_RE = re.compile(
+    r"\b(?:full|first|last|sur|given|middle|legal|display|preferred|employee|staff|"
+    r"contact|person)?\s*name\b", re.I)
 
 
 # ============================================================ logging / verbosity
@@ -421,6 +426,24 @@ def write_request_record(directory: str, name: str, method: str, url: str,
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(record, handle, indent=2, ensure_ascii=False)
     log_progress(f"[*] saved request -> {path}")
+    return path
+
+
+def write_response_record(directory: str, name: str, status: int, text: str) -> str:
+    """Write one raw response body to directory/resp_<name>.json (--save-response).
+
+    The body is saved verbatim (pretty-printed when it parses as JSON) so the exact DSR /
+    ValueDicts / DM0 shape is preserved for offline decoding of dictionary-encoded columns."""
+    os.makedirs(directory, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+    path = os.path.join(directory, f"resp_{safe_name}.json")
+    parsed = parse_json_lenient(text)
+    with open(path, "w", encoding="utf-8") as handle:
+        if parsed is not None:
+            json.dump(parsed, handle, indent=2, ensure_ascii=False)
+        else:
+            handle.write(text)
+    log_progress(f"[*] saved response (HTTP {status}, {len(text)}B) -> {path}")
     return path
 
 
@@ -1137,6 +1160,7 @@ def _page_binding(query: dict, base_binding: dict | None, window: int) -> dict:
 def execute_query(context: ReportContext, query: dict, count: int = 1000,
                   binding: dict | None = None, show_request: bool = False,
                   save_request: str | None = None, request_name: str = "query",
+                  save_response: str | None = None,
                   page_size: int = DEFAULT_PAGE_SIZE,
                   max_pages: int = MAX_PAGES) -> tuple[list[str], list[list]]:
     """POST SemanticQueryDataShapeCommand(s) and return (columns, rows).
@@ -1144,7 +1168,7 @@ def execute_query(context: ReportContext, query: dict, count: int = 1000,
     count<=0 means 'every row': the server caps each response, so we follow the DSR
     restart token (DS[0].RT), resend it, and concatenate pages until it stops or repeats.
     A positive count is an upper bound on total rows. --show-request/--save-request
-    capture the first page's request."""
+    capture the first page's request; --save-response writes every page's raw body."""
     fetch_all = not count or count <= 0
     remaining = None if fetch_all else count
     url = f"{context.cluster}/public/reports/querydata?synchronous=true"
@@ -1183,6 +1207,8 @@ def execute_query(context: ReportContext, query: dict, count: int = 1000,
 
         status, _, text = http_request(
             "POST", url, headers={"X-PowerBI-ResourceKey": context.resource_key}, body=body)
+        if save_response:
+            write_response_record(save_response, f"{request_name}_p{page_num}", status, text)
         if status != 200:
             if all_rows:  # keep what we already have rather than failing the whole pull
                 log_warning(f"[!] querydata HTTP {status} on page {page_num}; "
@@ -1611,6 +1637,209 @@ def project_columns(columns: list[str], rows: list[list],
     return new_columns, new_rows
 
 
+def find_name_columns(columns: list[str]) -> list[int]:
+    """Indices of person-name columns, to attach the PII owner's name to each row.
+
+    Matches on the column name alone (the part after the last '.'), so the entity prefix
+    - e.g. 'Staff Listing - MF West Region.' repeated on every column - is never matched."""
+    found = []
+    for index, name in enumerate(columns):
+        short = str(name).rsplit(".", 1)[-1]
+        if PII_NAME_COLUMN_RE.search(short):
+            found.append(index)
+    return found
+
+
+def value_is_pii(value: Any, kinds: set[str]) -> bool:
+    """True if `value` itself matches any of `kinds`. Used to blank the non-PII cells
+    (integer dictionary codes, nulls, placeholders) inside a flagged column."""
+    if value in (None, ""):
+        return False
+    text = str(value)
+    for kind in kinds:
+        fn = PII_DETECTORS[kind]["value"]
+        if fn and fn(text):
+            return True
+    return False
+
+
+def filter_pii_values(rows: list[list], col_kinds: list[set[str]],
+                      drop_empty_rows: bool = True, mask: bool = False,
+                      context_cols: set[int] | None = None) -> tuple[list[list], int, int]:
+    """Blank every cell that is not itself valid PII for its column's matched kinds, so a
+    flagged column shows only real values and not the codes/nulls around them. With `mask`,
+    the kept PII values are redacted (XXX-XX-1234) for evidence instead of shown in full.
+
+    `col_kinds[j]` is the set of kinds flagged for projected column j. `context_cols` are
+    identifier columns (the owner's name): their valid values are shown for every retained
+    row but do NOT by themselves keep a row. Returns (rows, kept_cell_count,
+    blanked_cell_count); with `drop_empty_rows`, rows with no PII in any *subject* column
+    are dropped."""
+    context_cols = context_cols or set()
+    out, kept, blanked = [], 0, 0
+    for row in rows:
+        new_row, has_value = [], False
+        for index, value in enumerate(row):
+            kinds = col_kinds[index] if index < len(col_kinds) else set()
+            if value_is_pii(value, kinds):
+                new_row.append(mask_pii_value(value, kinds) if mask else value)
+                if index not in context_cols:   # name columns don't keep a row on their own
+                    has_value = True
+                kept += 1
+            else:
+                new_row.append(None)
+                if value not in (None, ""):
+                    blanked += 1
+        if has_value or not drop_empty_rows:
+            out.append(new_row)
+    return out, kept, blanked
+
+
+# ---- evidence masking (query --evidence) ----
+# Each masker reveals only a non-identifying fragment of a matched value, leaving any
+# surrounding text intact, so a report can prove exposure without reproducing the PII.
+def _mask_tail(text: str, keep: int = 4) -> str:
+    """Mask every alphanumeric except the last `keep`, preserving separators."""
+    positions = [i for i, ch in enumerate(text) if ch.isalnum()]
+    reveal = set(positions[-keep:]) if keep > 0 and len(positions) > keep else (
+        set() if keep <= 0 else set(positions))
+    return "".join(ch if (not ch.isalnum() or i in reveal) else "X"
+                   for i, ch in enumerate(text))
+
+
+def _mask_email(value: str) -> str:
+    def repl(match: re.Match) -> str:
+        local, _, domain = match.group().partition("@")
+        head = local[:2] if len(local) >= 2 else local[:1]
+        return f"{head}{'*' * max(1, len(local) - len(head))}@{domain}"
+    return PII_EMAIL_RE.sub(repl, value)
+
+
+def _mask_phone(value: str) -> str:
+    def repl(match: re.Match) -> str:
+        cand = match.group()
+        if PII_DATE_RE.search(cand) or PII_PHONE_NOT_RE.fullmatch(cand.strip()):
+            return cand
+        return _mask_tail(cand, 4)
+    return PII_PHONE_RE.sub(repl, value)
+
+
+def _mask_ssn(value: str) -> str:
+    return PII_SSN_RE.sub(lambda m: f"XXX-XX-{m.group(3)}", value)
+
+
+def _mask_credit_card(value: str) -> str:
+    def repl(match: re.Match) -> str:
+        digits = re.sub(r"\D", "", match.group())
+        if 13 <= len(digits) <= 19 and digits[0] in "23456" and _luhn_ok(digits):
+            return _mask_tail(match.group(), 4)
+        return match.group()
+    return PII_CC_RE.sub(repl, value)
+
+
+def _mask_iban(value: str) -> str:
+    def repl(match: re.Match) -> str:
+        s = match.group()
+        if _iban_ok(s) and len(s) > 8:
+            return s[:4] + "X" * (len(s) - 8) + s[-4:]
+        return s
+    return PII_IBAN_RE.sub(repl, value.replace(" ", ""))
+
+
+def _mask_ip(value: str) -> str:
+    def repl4(match: re.Match) -> str:
+        parts = match.group().split(".")
+        if all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+            return f"{parts[0]}.{parts[1]}.x.x"
+        return match.group()
+    def repl6(match: re.Match) -> str:
+        cand = match.group()
+        try:
+            ipaddress.ip_address(cand)
+        except ValueError:
+            return cand
+        return cand.split(":")[0] + ":xxxx:…"
+    return PII_IPV6_RE.sub(repl6, PII_IPV4_RE.sub(repl4, value))
+
+
+def _mask_mac(value: str) -> str:
+    def repl(match: re.Match) -> str:
+        s = match.group()
+        sep = ":" if ":" in s else "-"
+        return sep.join(s.split(sep)[:3] + ["XX", "XX", "XX"])
+    return PII_MAC_RE.sub(repl, value)
+
+
+def _mask_nino(value: str) -> str:
+    return PII_NINO_RE.sub(lambda m: re.sub(r"\d", "X", m.group()), value)
+
+
+def _mask_address(value: str) -> str:
+    return PII_ADDRESS_RE.sub(
+        lambda m: re.sub(r"^\d{1,6}[A-Za-z]?", "XXX", m.group(), count=1), value)
+
+
+def _mask_geo(value: str) -> str:
+    def repl(match: re.Match) -> str:
+        return f"{match.group(1).split('.')[0]}.x, {match.group(2).split('.')[0]}.x"
+    return PII_GEO_RE.sub(repl, value)
+
+
+def _mask_dob(value: str) -> str:
+    """Reveal only the year; mask month and day."""
+    def repl(match: re.Match) -> str:
+        s = match.group()
+        year = re.search(r"\d{4}", s)
+        masked = re.sub(r"\d", "X", s)
+        if year:
+            start = year.start()
+            masked = masked[:start] + year.group() + masked[start + 4:]
+        return masked
+    return PII_DATE_RE.sub(repl, value)
+
+
+def _mask_person_name(value: str) -> str:
+    return re.sub(r"[^\W\d_]+",
+                  lambda m: m.group()[0] + "*" * (len(m.group()) - 1) if len(m.group()) > 1
+                  else m.group(), value)
+
+
+PII_MASKERS: dict[str, Any] = {
+    "email": _mask_email, "phone": _mask_phone, "ssn": _mask_ssn,
+    "credit_card": _mask_credit_card, "iban": _mask_iban, "ip": _mask_ip,
+    "mac": _mask_mac, "nino": _mask_nino, "address": _mask_address, "geo": _mask_geo,
+    "dob": _mask_dob, "passport": lambda v: _mask_tail(v, 4),
+    "drivers_license": lambda v: _mask_tail(v, 4), "name": _mask_person_name,
+}
+
+
+def mask_pii_value(value: Any, kinds: set[str]) -> Any:
+    """Return `value` with each kind in `kinds` that it matches masked in place; kinds are
+    applied in registry order so a cell matching two kinds gets both masked."""
+    if value in (None, ""):
+        return value
+    text = str(value)
+    masked = text
+    for kind in PII_KINDS:
+        if kind in kinds:
+            detector = PII_DETECTORS[kind]["value"]
+            masker = PII_MASKERS.get(kind)
+            if detector and masker and detector(masked):
+                masked = masker(masked)
+    return masked if masked != text else value  # unchanged -> keep original type
+
+
+def mask_pii_rows(rows: list[list], col_kinds: list[set[str]]) -> list[list]:
+    """Mask the PII cells of each row in place, leaving non-PII cells untouched (for
+    --evidence --pii-raw, where every cell is kept but PII is redacted)."""
+    masked = []
+    for row in rows:
+        masked.append([
+            mask_pii_value(value, col_kinds[index]) if index < len(col_kinds) else value
+            for index, value in enumerate(row)])
+    return masked
+
+
 # ============================================================ output helpers
 def write_csv(path: str, columns: list, rows: list[list]) -> str:
     """Write columns + rows to a UTF-8 CSV, creating parent directories as needed."""
@@ -1862,7 +2091,8 @@ def cmd_visuals(args: argparse.Namespace) -> None:
 
 
 def _run_query_source(context: ReportContext, args: argparse.Namespace,
-                      show_request: bool, save_request: str | None) -> tuple[list[str], list[list]]:
+                      show_request: bool, save_request: str | None,
+                      save_response: str | None = None) -> tuple[list[str], list[list]]:
     """Resolve the query source (--query-file / --visual N / --entity) and return rows."""
     if args.query_file:
         # Send a raw JSON body verbatim (e.g. one saved by --save-request). No pagination.
@@ -1878,6 +2108,8 @@ def _run_query_source(context: ReportContext, args: argparse.Namespace,
         status, response_headers, text = http_request(
             "POST", url, headers={"X-PowerBI-ResourceKey": context.resource_key},
             body=raw, raw_body=True)
+        if save_response:
+            write_response_record(save_response, "query_file", status, text)
         response = parse_json_lenient(text)
         if status != 200 or response is None:
             raise SystemExit(
@@ -1894,6 +2126,7 @@ def _run_query_source(context: ReportContext, args: argparse.Namespace,
             raise SystemExit(f"[x] visual {args.visual} has no parsable query; try `structure --raw`")
         return execute_query(context, visual["query"], count=args.count,
                              show_request=show_request, save_request=save_request,
+                             save_response=save_response,
                              request_name=f"visual_{args.visual}")
 
     # Build a query for an entity + columns. Columns come from the schema if present,
@@ -1933,45 +2166,88 @@ def _run_query_source(context: ReportContext, args: argparse.Namespace,
     print(f"[*] {args.entity}: {len(chosen)} column(s), {row_cap}")
     return execute_query(context, query, count=args.count,
                          show_request=show_request, save_request=save_request,
+                         save_response=save_response,
                          request_name=f"table_{args.entity}")
 
 
 def cmd_query(args: argparse.Namespace) -> None:
     """query: run one query and print/write the rows. Source is one of --query-file,
     --visual N, or --entity (+--columns)."""
+    # --evidence implies the PII scan (it redacts the PII the scan finds).
+    evidence = getattr(args, "evidence", False)
+    pii_on = getattr(args, "pii", False) or evidence
     # Validate --pii-kinds before any network round-trip so a typo fails fast.
-    pii_kinds = _resolve_pii_kinds(getattr(args, "pii_kinds", None)) \
-        if getattr(args, "pii", False) else None
+    pii_kinds = _resolve_pii_kinds(getattr(args, "pii_kinds", None)) if pii_on else None
 
     context = report_context_from_args(args)
     show_request = getattr(args, "show_request", False)
     save_request = getattr(args, "save_request", None)
+    save_response = getattr(args, "save_response", None)
 
-    columns, rows = _run_query_source(context, args, show_request, save_request)
+    columns, rows = _run_query_source(context, args, show_request, save_request, save_response)
 
     if not columns:
         raise SystemExit("[x] response carried no rows")
 
-    if getattr(args, "pii", False):
+    if pii_on:
         kinds = pii_kinds
         findings = detect_pii_columns(columns, rows, threshold=args.pii_threshold,
                                       min_matches=args.pii_min_matches, kinds=kinds)
         if not findings:
+            bar = (f">= {args.pii_threshold:.0%} and " if args.pii_threshold > 0 else "")
             print(f"[+] PII scan ({', '.join(kinds)}) over {len(columns)} column(s), "
-                  f"{len(rows)} row(s) sampled: nothing flagged at >= {args.pii_threshold:.0%} "
-                  "(tune with --pii-threshold / sample more with --count).")
+                  f"{len(rows)} row(s) sampled: no column had {bar}"
+                  f">= {args.pii_min_matches} matching value(s) "
+                  "(sample more with --count, or widen --pii-kinds).")
             return
+        # One column can carry several kinds; record them, in first-seen order.
+        all_flagged: list[int] = []
+        kinds_by_index: dict[int, set[str]] = {}
+        for finding in findings:
+            if finding["index"] not in all_flagged:
+                all_flagged.append(finding["index"])
+            kinds_by_index.setdefault(finding["index"], set()).add(finding["kind"])
+
+        # The owner's name column is context (attached to each PII row), never a subject
+        # that keeps a row on its own - so a staff listing isn't retained just for having
+        # names. Unless --pii-no-name, or names are the only PII found (then they stand in).
+        name_set = set() if getattr(args, "pii_no_name", False) else set(find_name_columns(columns))
+        subject = [i for i in all_flagged if i not in name_set]
+        if subject:
+            context = [i for i in find_name_columns(columns) if i in name_set]
+        else:                                  # only names matched -> show them as the result
+            subject, context = all_flagged, []
+
         print(f"[+] PII scan ({', '.join(kinds)}) over {len(columns)} column(s), "
               f"{len(rows)} row(s) sampled:")
-        for finding in findings:
-            detail = f"{finding['rate']:.0%} of {finding['total']} ({finding['basis']})"
-            print(f"    {finding['kind']:<16} {finding['name']}  [{detail}]")
-        keep: list[int] = []
-        for finding in findings:  # one column can carry two kinds; keep it once
-            if finding["index"] not in keep:
-                keep.append(finding["index"])
-        columns, rows = project_columns(columns, rows, keep)
-        print(f"[+] displaying {len(columns)} PII column(s) only")
+        for i in subject:
+            best = next(f for f in findings if f["index"] == i)
+            kinds_str = "+".join(sorted(kinds_by_index[i]))
+            print(f"    {kinds_str:<16} {columns[i]}  "
+                  f"[{best['matches']}/{best['total']} = {best['rate']:.0%}]")
+        for i in context:
+            print(f"    {'name (owner)':<16} {columns[i]}  [context column]")
+
+        order = context + subject            # name first, then the PII columns
+        columns, rows = project_columns(columns, rows, order)
+        col_kinds = [(kinds_by_index.get(i) or {"name"}) for i in order]
+        context_cols = set(range(len(context)))   # projected positions of the name columns
+        print(f"[+] {len(subject)} column(s) carry PII"
+              + (f" + {len(context)} name column(s)" if context else "")
+              + (" (evidence: masked)" if evidence else ""))
+
+        if not getattr(args, "pii_raw", False):
+            # Show only the cells that are themselves valid PII; drop rows with no subject PII.
+            rows, kept_cells, blanked = filter_pii_values(
+                rows, col_kinds, drop_empty_rows=True, mask=evidence, context_cols=context_cols)
+            print(f"[+] value filter: {kept_cells} PII value(s) "
+                  f"{'masked' if evidence else 'kept'}, {blanked} non-PII cell(s) blanked "
+                  f"(codes/placeholders); {len(rows)} row(s) with PII "
+                  "(--pii-raw keeps every cell)")
+        elif evidence:
+            # Keep every cell (--pii-raw) but still redact the PII ones.
+            rows = mask_pii_rows(rows, col_kinds)
+            print("[+] evidence: PII values masked in place (every cell kept)")
 
     print(f"[+] {len(rows)} row(s), {len(columns)} column(s): {', '.join(map(str, columns))[:200]}")
     limit = len(rows) if getattr(args, "all", False) else args.preview
@@ -1988,6 +2264,7 @@ def cmd_dump(args: argparse.Namespace) -> None:
     context = report_context_from_args(args)
     show_request = getattr(args, "show_request", False)
     save_request = getattr(args, "save_request", None)
+    save_response = getattr(args, "save_response", None)
     out_dir = args.out or "pbi_dump"
 
     # Build the list of (filename, query) targets to run.
@@ -2023,7 +2300,7 @@ def cmd_dump(args: argparse.Namespace) -> None:
         try:
             columns, rows = execute_query(context, query, count=args.count,
                                           show_request=show_request, save_request=save_request,
-                                          request_name=name)
+                                          save_response=save_response, request_name=name)
         except SystemExit as err:
             print(f"    [!] {err}")
             continue
@@ -2350,6 +2627,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="echo the exact method/URL/headers/body of each request sent")
         sub.add_argument("--save-request", metavar="DIR",
                          help="write each request (method/url/headers/body) as JSON to DIR")
+        sub.add_argument("--save-response", metavar="DIR",
+                         help="write each querydata response body (raw DSR/ValueDicts) as JSON to DIR")
         sub.add_argument("--resource-key", metavar="KEY",
                          help="override the X-PowerBI-ResourceKey instead of the r= value")
         sub.add_argument("--model-id", metavar="ID",
@@ -2397,10 +2676,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--pii-kinds", metavar="LIST", default="all",
                      help="comma list of kinds to scan, or 'all' (default). Choices: "
                           + ", ".join(PII_KINDS))
-    sub.add_argument("--pii-threshold", type=float, default=0.5, metavar="FRAC",
-                     help="min share of non-empty values that must match to flag a column (default 0.5)")
+    sub.add_argument("--pii-threshold", type=float, default=0.0, metavar="FRAC",
+                     help="optional: require this share of a column's non-empty values to "
+                          "match before keeping it (default 0.0 = keep any column with PII)")
     sub.add_argument("--pii-min-matches", type=int, default=1, metavar="N",
-                     help="min absolute matching values to flag a column (default 1)")
+                     help="min absolute matching values to keep a column (default 1)")
+    sub.add_argument("--pii-raw", action="store_true",
+                     help="keep every cell of the flagged columns instead of blanking the "
+                          "non-PII values (codes/placeholders) and dropping empty rows")
+    sub.add_argument("--evidence", action="store_true",
+                     help="redact the PII for reports: show only a fragment (SSN -> XXX-XX-1234, "
+                          "email -> jo***@domain, phone -> XXX-XXX-6604). Implies --pii")
+    sub.add_argument("--pii-no-name", action="store_true",
+                     help="do not attach the entity's name column to each PII row")
     sub.set_defaults(fn=cmd_query)
 
     sub = subparsers.add_parser("dump", parents=[shared], help="run every visual's query to CSV")

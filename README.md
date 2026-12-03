@@ -105,6 +105,7 @@ Available on `info`, `schema`, `visuals`, `structure`, `query`, `dump`:
 | `--save-raw DIR`    | Save every raw `modelsAndExploration` / `conceptualschema` body to `DIR`. |
 | `--show-request`    | Echo the exact method/URL/headers/body of each request sent. |
 | `--save-request DIR`| Write each request as a JSON record under `DIR` (reusable via `query --query-file`). |
+| `--save-response DIR`| Write each `querydata` response body (raw DSR / `ValueDicts` / `DM0`) as JSON under `DIR`, for offline decoding of dictionary-encoded columns. |
 | `--resource-key KEY`| Use `KEY` as `X-PowerBI-ResourceKey` instead of the `r=` value (also enables secure/undecodable embeds). |
 | `--model-id ID`     | Use `ID` as the `modelId` (e.g. a value lifted from a HAR). |
 
@@ -123,22 +124,68 @@ reads or writes a context keyed by the decoded value.
 | `--preview N`    | Rows to print (default `5`; ignored with `--all`). |
 | `--all`          | Print every fetched row, no preview truncation. |
 | `--out FILE`     | Write **all** fetched rows to this CSV. |
-| `--pii`          | Scan the fetched values and keep **only** columns carrying PII. Samples `--count` rows; pair with `--columns '*'` to scan the whole entity. |
+| `--pii`          | Scan the fetched values and keep **only** columns carrying PII, showing **only** the cells that are themselves valid PII. Samples `--count` rows; pair with `--columns '*'` to scan the whole entity. |
 | `--pii-kinds LIST` | Comma list of kinds to scan, or `all` (default). See the kind table below. |
-| `--pii-threshold FRAC` | Min share of a column's non-empty values that must match a kind to flag it (default `0.5`). |
-| `--pii-min-matches N`  | Min absolute matching values to flag a column (default `1`). |
+| `--pii-threshold FRAC` | Optional: require this share of a column's non-empty values to match before keeping it (default `0.0` = keep any column that has PII). |
+| `--pii-min-matches N`  | Min absolute matching values to keep a column (default `1`). |
+| `--pii-raw`      | Keep every cell of the flagged columns instead of blanking the non-PII values and dropping empty rows. |
+| `--evidence`     | Redact the PII for reports — show only a non-identifying fragment of each value (implies `--pii`). |
+| `--pii-no-name`  | Don't attach the entity's name column to each PII row. |
+
+#### Name attribution
+
+When `--pii` keeps a row, it also pulls in the entity's **name column** (any column whose
+name is `Name`, `Full Name`, `Employee Name`, …) as a leading context column, so each
+emitted row shows *whose* PII it is. The name column is never blanked and never keeps a row
+on its own — only rows that carry real subject PII (email/phone/SSN/…) are emitted, each
+with its owner's name. Under `--evidence` the name is masked to initials (`J*** N****`).
+Pass `--pii-no-name` to drop it. Matching is done on the column name alone, so a repeated
+entity prefix (`Staff Listing - MF West Region.`) is never mistaken for a name column.
+
+#### `--evidence` masking
+
+For a report you want to prove exposure without reproducing the data. Each kind reveals
+only a fragment, surrounding text intact, so a masked value still demonstrates the leak:
+
+| Kind | Masked form |
+|------|-------------|
+| `ssn` | `XXX-XX-6789` (last 4) |
+| `email` | `jo************@hud.gov` (first 2 of local part, domain kept) |
+| `phone` | `XXX-XXX-6604` (last 4 digits) |
+| `credit_card` | `XXXX XXXX XXXX 1111` (last 4) |
+| `iban` | `GB82XXXXXXXXXXXXXX5432` (country/check + last 4) |
+| `ip` | `192.168.x.x` (network only) |
+| `mac` | `00:1A:2B:XX:XX:XX` (OUI only) |
+| `nino` | `ABXXXXXXC` (digits masked) |
+| `passport` / `drivers_license` | last 4 chars |
+| `dob` | `1985-XX-XX` (year only) |
+| `address` | `XXX Baker Street` (house number masked) |
+| `geo` | `28.x, -82.x` (coarsened) |
+| `name` | `J*** N****` (initials) |
+
+`--evidence` works with `--out` (the CSV is redacted too) and with `--pii-raw` (every cell
+kept, PII cells redacted in place).
 
 #### `--pii` detection
 
-Classification is **value-based**: each sampled cell is tested by a per-kind matcher, and
-a column is flagged for a kind only when the share of its non-empty values matching is
-`>= --pii-threshold` with at least `--pii-min-matches` hits. The column **name never keeps
-a column on its own** — it only scopes the name-gated kinds (`dob`, `passport`,
-`drivers_license`, `name`, whose values are too generic to stand alone) and is reported as
-a signal otherwise. A column whose cells are integers, nulls or other non-PII placeholders
-is therefore **not** flagged even when it is named `phone` or `email`, because nothing in
-it matches the pattern. Each finding prints its kind, match rate, and basis
-(`values` / `name+values`); output is then projected to the PII columns only.
+Detection is **value-based** and works at two levels:
+
+- **Column level** — each sampled cell is tested by a per-kind matcher, and a column is
+  kept when it has at least `--pii-min-matches` matching values (and, if set, a match share
+  `>= --pii-threshold`). A column named `phone`/`email` whose cells are all integer codes or
+  nulls is therefore **not** kept, because nothing in it matches. The column **name never
+  keeps a column on its own** — it only scopes the name-gated kinds (`dob`, `passport`,
+  `drivers_license`, `name`, whose values are too generic to stand alone).
+- **Value level** — within the kept columns, every cell that is not itself valid PII (an
+  integer dictionary code, a null, a placeholder) is blanked, and rows left with no PII in
+  any column are dropped. So the output contains only real emails/phones/etc., not the
+  codes around them. Pass `--pii-raw` to keep every cell instead.
+
+> **Note on integer "codes".** Power BI dictionary-encodes string columns; a column that
+> shows sequential/repeating small integers (`0,1,2,…`) is carrying **unresolved dictionary
+> indices**, i.e. real values the decoder hasn't mapped yet — not empties. The flat-stream
+> decoder resolves `ValueDicts`; if a column still shows codes, capture the raw `querydata`
+> response so the encoding can be handled, rather than assuming those rows hold no PII.
 
 Matchers use structural validation, not just shape, to keep false positives down:
 
@@ -188,6 +235,14 @@ python3 pbi_public_extract.py query "<url>" --entity Customers --columns '*' \
 # Find and extract only the PII columns (emails + phones) of an entity
 python3 pbi_public_extract.py query "<url>" --entity Customers --columns '*' \
     --pii --count 0 --all --out customers_pii.csv
+
+# Redacted evidence for a report (masked values, CSV redacted too)
+python3 pbi_public_extract.py query "<url>" --entity Customers --columns '*' \
+    --evidence --count 0 --all --out customers_pii_redacted.csv
+
+# Capture the raw querydata response to inspect the DSR / ValueDicts encoding
+python3 pbi_public_extract.py query "<url>" --entity Customers --columns '*' \
+    --save-response ./raw
 
 # Stricter PII flagging: a column must be >=90% matching values
 python3 pbi_public_extract.py query "<url>" --entity Customers --columns '*' \
