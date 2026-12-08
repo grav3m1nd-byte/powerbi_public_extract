@@ -1882,52 +1882,137 @@ def write_csv(path: str, columns: list, rows: list[list]) -> str:
     return path
 
 
-def print_rows(rows: list[list], columns: list, limit: int, omit_nulls: bool = False) -> None:
-    """Print up to `limit` rows as JSON objects, then a '... N more' line if truncated.
-    Pass limit >= len(rows) (e.g. via --all) to print everything. With `omit_nulls`, keys
-    whose value is null/empty are left out of each object."""
-    for row in rows[:limit]:
-        obj = dict(zip(columns, row))
+def format_table(columns: list, rows: list[list], max_col: int = 60,
+                 indent: str = "") -> str:
+    """Render columns + rows as an aligned, monospaced ASCII table.
+
+    Cells are stringified (None -> ""), newlines flattened, and each column is
+    capped at `max_col` chars with an ellipsis so one wide value can't blow up
+    the layout. Returns the whole block as a single string (no trailing newline)."""
+    headers = [str(c) for c in columns]
+
+    def cell(value: Any) -> str:
+        text = "" if value is None else str(value).replace("\n", " ").replace("\r", "")
+        return text if len(text) <= max_col else text[: max_col - 1] + "…"
+
+    body = [[cell(row[i] if i < len(row) else "") for i in range(len(headers))]
+            for row in rows]
+    widths = [len(h) for h in headers]
+    for row in body:
+        for i, text in enumerate(row):
+            widths[i] = max(widths[i], len(text))
+
+    def line(cells: list[str]) -> str:
+        return indent + " | ".join(text.ljust(widths[i]) for i, text in enumerate(cells))
+
+    rule = indent + "-+-".join("-" * width for width in widths)
+    out = [line(headers), rule]
+    out += [line(row) for row in body]
+    return "\n".join(out)
+
+
+def print_table(columns: list, rows: list[list], indent: str = "   ") -> None:
+    """Print an aligned table, or a terse note when there is nothing to tabulate."""
+    if not columns:
+        print(indent + "(no columns)")
+        return
+    print(format_table(columns, rows, indent=indent))
+
+
+def print_rows(rows: list[list], columns: list, limit: int, omit_nulls: bool = False,
+               fmt: str = "text") -> None:
+    """Print up to `limit` rows, then a '... N more' line if truncated. Pass
+    limit >= len(rows) (e.g. via --all) to print everything.
+
+    fmt: 'text'/'json' print one JSON object per row (the default wire view);
+    'table' prints an aligned ASCII table. With `omit_nulls`, null/empty fields
+    are dropped from JSON objects (and shown blank in table cells)."""
+    shown = rows[:limit]
+    if fmt == "table":
         if omit_nulls:
-            obj = {key: value for key, value in obj.items() if value not in (None, "")}
-        print("   " + json.dumps(obj, ensure_ascii=False, default=str))
+            shown = [["" if value in (None, "") else value for value in row] for row in shown]
+        print_table(columns, shown)
+    else:
+        for row in shown:
+            obj = dict(zip(columns, row))
+            if omit_nulls:
+                obj = {key: value for key, value in obj.items() if value not in (None, "")}
+            print("   " + json.dumps(obj, ensure_ascii=False, default=str))
     if len(rows) > limit:
         print(f"   ... {len(rows) - limit} more")
 
 
 # ============================================================ commands (URL)
+def _emit_fields(fields: list[tuple[str, Any]], fmt: str) -> None:
+    """Render an ordered list of (label, value) pairs as text, a 2-col table, or JSON."""
+    if fmt == "json":
+        print(json.dumps({label: value for label, value in fields},
+                         indent=2, ensure_ascii=False, default=str))
+    elif fmt == "table":
+        print(format_table(["field", "value"],
+                           [[label, value] for label, value in fields], max_col=120))
+    else:
+        width = max((len(label) for label, _ in fields), default=0)
+        for label, value in fields:
+            print(f"{label.ljust(width)} : {value}")
+
+
 def cmd_decode(args: argparse.Namespace) -> None:
     """decode: show the resource key / tenant id from the r= value, no network."""
     decoded = decode_resource_param(args.value or args.key)
-    print(f"resource key (k) : {decoded.get('k')}")
-    print(f"tenant id    (t) : {decoded.get('t')}")
-    for key, value in decoded.items():
-        if key not in ("k", "t"):
-            print(f"other        ({key}) : {value}")
-    print(f"\nX-PowerBI-ResourceKey: {decoded.get('k')}")
+    fmt = getattr(args, "format", "text")
+    fields = [("resource key (k)", decoded.get("k")), ("tenant id (t)", decoded.get("t"))]
+    fields += [(f"other ({key})", value) for key, value in decoded.items()
+               if key not in ("k", "t")]
+    _emit_fields(fields, fmt)
+    if fmt == "text":
+        print(f"\nX-PowerBI-ResourceKey: {decoded.get('k')}")
 
 
 def cmd_info(args: argparse.Namespace) -> None:
     """info: bootstrap and print the resolved ids, cluster and counts."""
     context = report_context_from_args(args)
-    print(f"resource key : {context.resource_key}")
-    print(f"tenant id    : {context.tenant_id}")
-    print(f"cluster      : {context.cluster}")
-    print(f"report id    : {context.report_id}")
-    print(f"model id     : {context.model_id}")
-    print(f"dataset id   : {context.dataset_id}")
-    print(f"tables       : {len(context.tables)}")
-    print(f"visuals      : {len(context.visuals)}")
-    print(f"visuals w/ query: {sum(1 for v in context.visuals if v.get('queries'))}")
+    fields: list[tuple[str, Any]] = [
+        ("resource key", context.resource_key),
+        ("tenant id", context.tenant_id),
+        ("cluster", context.cluster),
+        ("report id", context.report_id),
+        ("model id", context.model_id),
+        ("dataset id", context.dataset_id),
+        ("tables", len(context.tables)),
+        ("visuals", len(context.visuals)),
+        ("visuals w/ query", sum(1 for v in context.visuals if v.get("queries"))),
+    ]
     if not context.tables:
         entities = entities_in_visuals(context)
-        print(f"entities in visuals: {', '.join(entities) if entities else '(none)'}")
+        fields.append(("entities in visuals", ", ".join(entities) if entities else "(none)"))
+    _emit_fields(fields, getattr(args, "format", "text"))
 
 
 def cmd_schema(args: argparse.Namespace) -> None:
     """schema: list every table and column; falls back to visual-referenced columns."""
     context = report_context_from_args(args)
+    fmt = getattr(args, "format", "text")
+
     if context.tables:
+        # (table, column, type) triples, honouring --max-cols per table.
+        triples: list[list] = []
+        for table in context.tables:
+            columns = table.get("columns") or []
+            for column in columns[: args.max_cols]:
+                triples.append([table["name"], column["name"], column.get("type")])
+        if fmt == "json":
+            print(json.dumps(
+                {"model": context.model_id, "dataset": context.dataset_id,
+                 "tables": [{"name": t["name"],
+                             "columns": [{"name": c["name"], "type": c.get("type")}
+                                         for c in (t.get("columns") or [])]}
+                            for t in context.tables]},
+                indent=2, ensure_ascii=False, default=str))
+            return
+        if fmt == "table":
+            print_table(["table", "column", "type"], triples)
+            return
         print(f"model {context.model_id}  dataset {context.dataset_id}  "
               f"({len(context.tables)} tables)\n")
         for table in context.tables:
@@ -1943,6 +2028,18 @@ def cmd_schema(args: argparse.Namespace) -> None:
 
     # No schema payload: show the columns the report's own visuals reference instead.
     entities = entities_in_visuals(context)
+    if fmt in ("table", "json"):
+        pairs = [[entity, column]
+                 for entity in entities
+                 for column in entity_columns_from_visuals(context, entity)[: args.max_cols]]
+        if fmt == "json":
+            print(json.dumps({"schema": None, "source": "visuals",
+                              "columns": [{"entity": e, "column": c} for e, c in pairs]},
+                             indent=2, ensure_ascii=False, default=str))
+        else:
+            print_table(["entity", "column (from visuals)"], pairs)
+        return
+
     print("[!] the payload carried no inline table schema; "
           "showing columns referenced by the report's own visuals.\n")
     if entities:
@@ -2086,23 +2183,75 @@ def _print_payload_layout(payload: Any, max_depth: int) -> None:
         print("    none - inspect the tree above to adapt the extractor.")
 
 
+def _structure_rows(context: ReportContext) -> list[list]:
+    """Flatten pages->visuals into one row per visual for the table view."""
+    index_by_container_id = {v.get("id"): v["index"]
+                             for v in context.visuals if v.get("id") is not None}
+    rows: list[list] = []
+    for section in (context.sections or []):
+        for visual in section["visuals"]:
+            flat_index = index_by_container_id.get(visual["id"])
+            rows.append([
+                section["order"], section["display"],
+                flat_index if flat_index is not None else "",
+                visual["title"], ", ".join(visual["entities"]) or "—",
+                visual["ncols"] if visual["has_query"] else 0,
+                "yes" if visual["has_query"] else "no",
+            ])
+    return rows
+
+
 def cmd_structure(args: argparse.Namespace) -> None:
-    """structure: report->page->visual tree; --raw dumps the payload layout; --json emits it."""
+    """structure: report->page->visual tree; --raw dumps the payload layout; --json/--format emit it."""
     context = report_context_from_args(args)
+    fmt = getattr(args, "format", "text")
     if args.raw:
         if context.raw_payload is None:
             raise SystemExit("[x] cached bootstrap has no raw payload; re-run with --no-cache")
         _print_payload_layout(context.raw_payload, args.depth)
         return
-    _print_topology(context, as_json=args.json)
+    if fmt == "table":
+        print_table(["page", "page name", "visual", "title", "entities", "cols", "has_query"],
+                    _structure_rows(context))
+        return
+    _print_topology(context, as_json=args.json or fmt == "json")
 
 
 def cmd_visuals(args: argparse.Namespace) -> None:
     """visuals: list each visual and the entities/columns its query projects."""
     context = report_context_from_args(args)
+    fmt = getattr(args, "format", "text")
     if not context.visuals:
-        print("[!] no visual containers in the exploration payload")
+        if fmt == "json":
+            print("[]")
+        else:
+            print("[!] no visual containers in the exploration payload")
         return
+
+    if fmt in ("table", "json"):
+        records = []
+        for visual in context.visuals:
+            queries = visual.get("queries") or []
+            entities: list[str] = []
+            selects = 0
+            for query in queries:
+                ents, column_names = summarize_query(query)
+                entities += [e for e in ents if e not in entities]
+                selects += len(column_names)
+            records.append({"visual": visual["index"],
+                            "title": visual.get("title") or "visual",
+                            "id": visual.get("id"),
+                            "queries": len(queries),
+                            "entities": ", ".join(entities),
+                            "selects": selects})
+        if fmt == "json":
+            print(json.dumps(records, indent=2, ensure_ascii=False, default=str))
+        else:
+            print_table(["visual", "title", "id", "queries", "entities", "selects"],
+                        [[r["visual"], r["title"], r["id"], r["queries"],
+                          r["entities"], r["selects"]] for r in records])
+        return
+
     without_query = 0
     for visual in context.visuals:
         queries = visual.get("queries") or []
@@ -2313,7 +2462,7 @@ def cmd_query(args: argparse.Namespace) -> None:
 
     print(f"[+] {len(rows)} row(s), {len(columns)} column(s): {', '.join(map(str, columns))[:200]}")
     limit = len(rows) if getattr(args, "all", False) else args.preview
-    print_rows(rows, columns, limit, omit_nulls=no_nulls)
+    print_rows(rows, columns, limit, omit_nulls=no_nulls, fmt=getattr(args, "format", "text"))
     if args.count and args.count > 0 and len(rows) >= args.count:
         print(f"[!] stopped at the --count {args.count} cap; more rows may exist. "
               "Use --count 0 to fetch every row.")
@@ -2351,8 +2500,10 @@ def cmd_dump(args: argparse.Namespace) -> None:
     if not targets:
         raise SystemExit("[x] nothing to dump (no visuals; try --entity T)")
 
+    fmt = getattr(args, "format", "text")
     total_rows = 0
     seen_queries: set[str] = set()  # skip visuals whose query is byte-identical to one dumped
+    written: list[dict] = []        # per-file summary for --format table/json
     for name, query in targets:
         signature = json.dumps(query, sort_keys=True)
         if signature in seen_queries:
@@ -2371,9 +2522,16 @@ def cmd_dump(args: argparse.Namespace) -> None:
             continue
         path = write_csv(os.path.join(out_dir, name + ".csv"), columns, rows)
         print(f"    {len(rows)} row(s), {len(columns)} col(s) -> {path}")
+        written.append({"name": name, "rows": len(rows), "cols": len(columns), "path": path})
         total_rows += len(rows)
         time.sleep(args.delay)  # be gentle; avoid hammering the data plane
     print(f"\n[+] {total_rows} row(s) across {len(seen_queries)} queries -> {out_dir}/")
+    if fmt == "json":
+        print(json.dumps(written, indent=2, ensure_ascii=False, default=str))
+    elif fmt == "table" and written:
+        print()
+        print_table(["name", "rows", "cols", "path"],
+                    [[w["name"], w["rows"], w["cols"], w["path"]] for w in written])
 
 
 # ============================================================ discover
@@ -2463,8 +2621,22 @@ def cmd_discover(args: argparse.Namespace) -> None:
                 except SystemExit as err:
                     entry["status"] = "dead: " + str(err).replace("\n", " ")[:120]
 
-    if args.json:
+    fmt = getattr(args, "format", "text")
+    if args.json or fmt == "json":
         print(json.dumps(by_tenant, indent=2, ensure_ascii=False))
+        return
+
+    if fmt == "table":
+        rows = [[entry["tenant"], entry["key"], entry.get("status", ""), entry.get("url") or ""]
+                for tenant in sorted(by_tenant) for entry in by_tenant[tenant]]
+        print_table(["tenant", "resource_key", "status", "url"], rows, indent="")
+        skipped = f"; {undecodable} undecodable (secure embeds/junk)" if undecodable else ""
+        print(f"\n[+] {len(seen_keys)} key(s) across {len(by_tenant)} tenant(s){skipped}")
+        if args.out:
+            csv_rows = [[e["tenant"], e["key"], e.get("status", ""), e.get("url") or "", e["source"]]
+                        for entries in by_tenant.values() for e in entries]
+            write_csv(args.out, ["tenant", "resource_key", "status", "url", "source"], csv_rows)
+            print(f"[+] wrote {args.out}")
         return
 
     for tenant in sorted(by_tenant):
@@ -2560,11 +2732,25 @@ def cmd_tenant(args: argparse.Namespace) -> None:
                 continue
             rows.append([name, report_id, key, tenant or "", artifact.get("webUrl") or ""])
 
+    fmt = getattr(args, "format", "text")
+    cols = ["name", "reportId", "resourceKey", "tenantId", "webUrl"]
+    if fmt == "json":
+        print(json.dumps([dict(zip(cols, r)) for r in rows],
+                         indent=2, ensure_ascii=False, default=str))
+        if args.out:
+            write_csv(args.out, cols, rows)
+            print(f"[+] wrote {args.out}")
+        return
+
     scope = f" in tenant {args.tenant}" if args.tenant else ""
     print(f"[+] {len(rows)} publish-to-web report(s){scope}")
-    for name, report_id, key, _tenant, _url in rows:
-        display = (name or "(unnamed)")[:42]
-        print(f"  {display:42}  key={key or '(not in admin list)'}  report={report_id}")
+    if fmt == "table":
+        print_table(cols, [[name, report_id, key or "(not in admin list)", tenant, url]
+                           for name, report_id, key, tenant, url in rows], indent="")
+    else:
+        for name, report_id, key, _tenant, _url in rows:
+            display = (name or "(unnamed)")[:42]
+            print(f"  {display:42}  key={key or '(not in admin list)'}  report={report_id}")
     missing = sum(1 for r in rows if not r[2])
     if missing:
         print(f"\n[!] {missing} report(s) had no view URL in the admin response, so no "
@@ -2636,7 +2822,8 @@ def cmd_replay(args: argparse.Namespace) -> None:
             continue
         columns, rows = rows_from_response(json.loads(text))
         print(f"    -> {len(rows)} row(s): {', '.join(map(str, columns))[:160]}")
-        print_rows(rows, columns, len(rows) if getattr(args, "all", False) else args.preview)
+        print_rows(rows, columns, len(rows) if getattr(args, "all", False) else args.preview,
+                   fmt=getattr(args, "format", "text"))
         if args.out:
             print(f"       wrote {write_csv(os.path.join(args.out, f'visual_{position:03d}.csv'), columns, rows)}")
         total_rows += len(rows)
@@ -2646,6 +2833,8 @@ def cmd_replay(args: argparse.Namespace) -> None:
 def cmd_har_schema(args: argparse.Namespace) -> None:
     """har-schema: extract the table/column schema from a captured modelsAndExploration."""
     har = load_har(args.har)
+    fmt = getattr(args, "format", "text")
+    tables: list[dict] = []
     for entry in models_entries(har):
         text = ((entry.get("response") or {}).get("content") or {}).get("text") or ""
         try:
@@ -2653,10 +2842,24 @@ def cmd_har_schema(args: argparse.Namespace) -> None:
         except Exception:
             print("[!] modelsAndExploration body missing/unparsable in HAR")
             continue
-        for table in extract_tables(payload):
-            print(f"  {table['name']}  [{len(table['columns'])} cols]")
-            for column in table["columns"][: args.max_cols]:
-                print(f"      {column['name']} : {column.get('type')}")
+        tables += extract_tables(payload)
+
+    if fmt == "json":
+        print(json.dumps(
+            [{"name": t["name"],
+              "columns": [{"name": c["name"], "type": c.get("type")}
+                          for c in t["columns"][: args.max_cols]]}
+             for t in tables], indent=2, ensure_ascii=False, default=str))
+        return
+    if fmt == "table":
+        triples = [[t["name"], c["name"], c.get("type")]
+                   for t in tables for c in t["columns"][: args.max_cols]]
+        print_table(["table", "column", "type"], triples)
+        return
+    for table in tables:
+        print(f"  {table['name']}  [{len(table['columns'])} cols]")
+        for column in table["columns"][: args.max_cols]:
+            print(f"      {column['name']} : {column.get('type')}")
 
 
 # ============================================================ CLI
@@ -2675,6 +2878,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="route all HTTP(S) through this proxy, e.g. http://127.0.0.1:8080")
     shared.add_argument("--insecure", action="store_true",
                         help="skip TLS verification (for an intercepting proxy's self-signed cert)")
+    shared.add_argument("--format", choices=("text", "table", "json"), default="text",
+                        help="output format for every command: text (default human view), "
+                             "table (aligned ASCII table), or json")
 
     def add_url_arguments(sub: argparse.ArgumentParser, cache: bool = True) -> None:
         """Options common to every command that bootstraps from a URL."""

@@ -90,9 +90,26 @@ python3 pbi_public_extract.py query "https://app.powerbi.com/view?r=eyJrIjoi..."
 | `-d`, `--debug`   | Wire-level diagnostics (method/URL/status/size/timing, cluster resolution, DSR dialect, pagination) to stderr, plus full tracebacks on error. Implies `-v`. |
 | `--proxy URL`     | Route all HTTP(S) through this proxy, e.g. `http://127.0.0.1:8080`. Applies to every request (viewer page, `modelsAndExploration`, `conceptualschema`, `querydata`). |
 | `--insecure`      | Skip TLS verification — needed when an intercepting proxy (Burp/ZAP/mitmproxy) presents its own CA. Use only against an interception endpoint you control. |
+| `--format {text,table,json}` | Output format for every command. `text` (default) is the human view each command already prints; `table` renders the command's primary data as an aligned ASCII table; `json` emits it as JSON. |
+
+`--format` controls how each command's **primary output** is rendered:
+
+| Command | `--format table` / `json` renders |
+|---------|-----------------------------------|
+| `decode`, `info` | the field/value pairs |
+| `schema`, `har-schema` | `(table, column, type)` rows (or `(entity, column)` from the visual fallback) |
+| `visuals` | one row per visual: index, title, id, query count, entities, selects |
+| `structure` | one row per visual across all pages (tree stays the default `text` view) |
+| `query`, `replay` | the result rows — `table` as a grid, `text`/`json` as one JSON object per row |
+| `dump` | a summary of the CSVs written (files are always written regardless of format) |
+| `discover`, `tenant` | the grouped keys / report listing |
+
+Table cells are capped at 60 chars (120 for field/value pairs) with an ellipsis so one wide
+value can't break alignment. The legacy `--json` flag on `structure`, `discover` and `tenant`
+still works and is equivalent to `--format json`.
 
 All human-readable logging goes to **stderr**, so **stdout stays clean** for data — row
-previews, CSV paths and `structure --json` can be piped without noise.
+previews, CSV paths and `--format json`/`--json` output can be piped without noise.
 
 ### URL-command options
 
@@ -352,9 +369,11 @@ own authorized Azure AD / Power BI sign-in; this tool does not perform the OAuth
 
 ## Output
 
-- **Row previews** print to stdout as one JSON object per row.
-- **CSV** (`--out`) always contains *every* fetched row, regardless of `--preview`.
-- **`structure --json`** emits the page/visual tree as JSON for further processing.
+- **Row previews** print to stdout as one JSON object per row by default; `--format table`
+  prints an aligned grid and `--format json` keeps the JSON objects.
+- **CSV** (`--out`) always contains *every* fetched row, regardless of `--preview` or `--format`.
+- **`--format table`/`json`** (or the legacy `--json` on `structure`/`discover`/`tenant`)
+  renders each command's primary data as a table or JSON for further processing.
 
 ## Caching
 
